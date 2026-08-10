@@ -294,8 +294,6 @@ struct yolo_detector_filter : public filter_data, public std::enable_shared_from
 		float smithModelTau = 0.02f;
 		bool smithAutoTau = true;
 
-		// 目标中心EMA平滑开关（低分辨率/双机专用，默认关）
-		bool aimSmoothingEnabled = false;
 
 		// IMM交互多模型滤波器
 		bool immFilterEnabled = false;

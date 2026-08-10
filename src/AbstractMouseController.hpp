@@ -131,9 +131,8 @@ protected:
 
     VariationalBayesFilter vbFilter;
 
-    // 目标切换保护：换目标帧强制关预测 + 平滑重置（预测状态属于旧目标）
+    // 目标切换保护：换目标帧强制关预测（预测状态属于旧目标）
     int lastPredictionTrackId_ = -1;
-    int smoothedTrackId_ = -1;
 
     OneEuroFilter oneEuroX_;
     OneEuroFilter oneEuroY_;
@@ -224,10 +223,6 @@ protected:
     // 抑制"同一旧位置持续推"造成的来回过冲振荡 (单机高检测帧率不受影响).
     std::chrono::steady_clock::time_point lastDetectionsUpdate_ = std::chrono::steady_clock::now();
 
-    // 移动输出 EMA 平滑状态 (aim_smoothing): 抑制低分辨率/双机画面检测框像素抖动造成的大幅突跳
-    // 目标中心平滑状态 (低分辨率/双机画面检测框每帧跳几十像素)
-    float smoothedTargetX_ = -1.0f;
-    float smoothedTargetY_ = -1.0f;
 
     // 子像素累积器：SendInput 需要整数 mickey，但 PID/SlewRate 等输出常为 <1px 浮点数；
     // 游戏 Raw Input 下小数被 static_cast<int> 截断为 0 → 视觉上"不动"。此处累积余数凑够 1 再发。

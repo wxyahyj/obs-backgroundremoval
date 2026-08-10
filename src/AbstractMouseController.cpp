@@ -306,8 +306,6 @@ void AbstractMouseController::tick()
     std::lock_guard<std::mutex> lock(mutex);
 
     if (!config.enableMouseControl) {
-        smoothedTargetX_ = -1.0f;
-        smoothedTargetY_ = -1.0f;
         if (autoTriggerHolding) {
             performClickUp();
             autoTriggerHolding = false;
@@ -339,8 +337,6 @@ void AbstractMouseController::tick()
     }
 
     if (!shouldAim) {
-        smoothedTargetX_ = -1.0f;
-        smoothedTargetY_ = -1.0f;
         if (isMoving) {
             obs_log(LOG_INFO, "[%s] AIM_EXIT: shouldAim=false isMoving=true → resetPid+Motion", getLogPrefix());
             isMoving = false;
@@ -562,43 +558,6 @@ void AbstractMouseController::tick()
     previousTargetX = targetPixelX;
     previousTargetY = targetPixelY;
 
-    // 目标中心自适应 EMA 平滑: 低分辨率/双机画面 (320x320) 检测框每帧跳几十像素,
-    // 平滑后 error 稳定 → 输出平滑不突跳, 且不衰减输出 (真实目标移动仍能跟上)。
-    // alpha 按跳动量自适应: 大跳(目标真动/换目标)高 alpha 快跟, 小幅抖(检测噪点)低 alpha 压平。
-    // 注意: 平滑有固定滞后(稳态滞后 = v*(1-α)/α), 目标急转弯时准星拖着旧方向走。
-    // 仅低分辨率/双机场景开启 (aimSmoothingEnabled), 高分辨率本地推理默认关。
-    if (config.aimSmoothingEnabled) {
-    {
-        // 目标切换 → 强制重置平滑状态（旧目标的平滑位置属于旧目标，不能带入）
-        if (lockedTrackId != smoothedTrackId_) {
-            smoothedTrackId_ = lockedTrackId;
-            smoothedTargetX_ = -1.0f;
-            smoothedTargetY_ = -1.0f;
-        }
-        if (smoothedTargetX_ < 0.0f) {
-            smoothedTargetX_ = targetPixelX;
-            smoothedTargetY_ = targetPixelY;
-        } else {
-            float jump = std::max(std::abs(targetPixelX - smoothedTargetX_),
-                                  std::abs(targetPixelY - smoothedTargetY_));
-            float alpha = 0.4f;
-            if (jump > 60.0f) {
-                // 目标跳很远: 换目标或真的大移动, 直接跟 (避免永久滞后)
-                smoothedTargetX_ = targetPixelX;
-                smoothedTargetY_ = targetPixelY;
-                alpha = 1.0f;
-            } else if (jump > 30.0f) {
-                alpha = 0.8f;
-            } else if (jump < 6.0f) {
-                alpha = 0.25f; // 小幅抖: 重平滑压噪
-            }
-            smoothedTargetX_ += alpha * (targetPixelX - smoothedTargetX_);
-            smoothedTargetY_ += alpha * (targetPixelY - smoothedTargetY_);
-            targetPixelX = smoothedTargetX_;
-            targetPixelY = smoothedTargetY_;
-        }
-    }
-    }
 
     float errorX = targetPixelX - fovCenterX + config.screenOffsetX;
     float errorY = targetPixelY - fovCenterY + config.screenOffsetY;

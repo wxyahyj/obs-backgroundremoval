@@ -187,9 +187,6 @@ struct MouseControllerConfig {
     float oneEuroBeta = 0.007f;
     float oneEuroDCutoff = 1.0f;
 
-    // 目标中心自适应EMA平滑（低分辨率/双机检测框跳帧专用）
-    // 默认关：平滑会引入固定滞后，目标转弯时准星拖着旧方向走。高分辨率本地推理必须关。
-    bool aimSmoothingEnabled = false;
 
     // SlewRate控制器（限速平滑趋近）
     bool slewRateEnabled = false;
