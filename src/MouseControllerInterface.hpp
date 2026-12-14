@@ -23,12 +23,14 @@ enum class ControllerType {
 };
 
 
+// 算法类型。与独立版(YoloAim)对齐 —— 只保留两个控制器：
+//  - AdvancedPID: 动态P增益 + 自适应D + 卡尔曼输出级联
+//  - AiModPID:    双卡尔曼 + atan2 限幅 + kp/ki 积分自适应(参数复用 external_* 组)
+// 旧的 ExternalPID(mpid) 已随独立版精简一并移除(2026-10-06)。
+// 注意: 读配置时旧值 0/1 会被归一到 AdaptivePID, 见 yolo-detector-filter.cpp。
 enum class AlgorithmType {
-    AdvancedPID,      // 0: 高级PID（动态P增益+卡尔曼滤波）
-    ExternalPID,      // 1: 专业PID（外部库逆向重构）
-    AimController,    // 2: aim 控制器（增量式PID+运动预测+柏林噪声）
-    SlewRate,         // 3: SlewRate（限速平滑趋近）
-    AdaptivePID       // 4: 自适应PID（位置式+自适应积分增益+积分死区）
+    AdvancedPID = 0,  // 0: 高级PID（动态P增益+自适应D+卡尔曼输出级联）
+    AiModPID    = 1   // 1: AiMod PID（双卡尔曼+atan2限幅+kp/ki积分自适应）
 };
 
 // PID闁轰胶澧楀畵渚€宕堕悙鍓佹闁告垼濮ら弳鐔虹尵鐠囪尙鈧?
@@ -64,21 +66,14 @@ struct PidDebugData {
 
     // === 闁硅矇鍐ㄧ厬婵☆垪鈧磭纭€闁煎浜滄慨鈺冩嫚婵犲啯鐒?===
     int controlMode = 0;   // 0=IDLE 1=TRACKING 2=LOCKED 3=I_SATURATION 4=OSCILLATING 5=PREDICTING
-    int algorithmType = 0; // 0=AdvancedPID 1=ExternalPID 5=NeuralPath 6=AimController
+    int algorithmType = 0; // 0=AdvancedPID 1=AiModPID
 
-    // === 濡増绻傞ˇ鑽ゆ嫚婵犲啯鐒藉ǎ鍥ｅ墲娴?===
+// === 濡増绻傞ˇ鑽ゆ嫚婵犲啯鐒藉ǎ鍥ｅ墲娴?===
     bool isFiring = false;
     float smoothingFactorX = 0;
     float smoothingFactorY = 0;
 
-    // === AimController 濞戞挻鎸鹃弫銈囨嫬閸愵厾妲搁悗娑欘殕椤?===
-    float aimPredictedX = 0;   // 閺夆晜鍔曟慨鈺傦紣閸曨剛銈撮柣?X 閺夌偞娼欐禍鍝ョ矓?
-    float aimPredictedY = 0;   // 閺夆晜鍔曟慨鈺傦紣閸曨剛銈撮柣?Y 閺夌偞娼欐禍鍝ョ矓?
-    float aimFusedX = 0;       // 闁捐绉撮幃搴ㄥ触鎼达絾鐣?X 閺夌偟顥愰銈咁啅椤曞棛绀勯柛妯煎枎椤?濡澘瀚粊?闁哄洩灏欓崵搴ㄦ晬?
-    float aimFusedY = 0;       // 闁捐绉撮幃搴ㄥ触鎼达絾鐣?Y 閺夌偟顥愰銈咁啅?
-    float aimCurveLen = 0;     // 闁捐绉撮幃搴ｆ嫚椤栨碍鈻曢柛姘灴閸ｆ椽姊归崹顔碱唺
-
-    // === 闁哄啫鐖煎Λ鍧楀箣缁涘湱绀勯柣顫妺缁剟宕㈤崱妤€钑夐悹浣规緲缂嶅秹鏁?===
+    // === 闁哄啫鐖煎Λ鍧楀箣缁涘湱绀勯柣顫妺缁妺缁剟宕㈤崱妤€钑夐悹浣规緲缂嶅秹鏁?===
     std::chrono::steady_clock::time_point timestamp;
 };
 using PidDataCallback = std::function<void(const PidDebugData&)>;
@@ -106,18 +101,24 @@ struct MouseControllerConfig {
     AlgorithmType algorithmType = AlgorithmType::AdvancedPID;
     
     // 濡ゅ倹顭囨鍢滻D闁告瑥鍊归弳鐔兼晬閸垻缈辩紒鐘亾闁绘鐗炵槐?
-    float pidPMin = 0.15f;
-    float pidPMax = 0.6f;
-    float pidPSlope = 1.0f;
-    float pidD = 0.007f;
-    float pidI = 0.01f;
     float maxPixelMove = 128.0f;
+    // === 高级PID(AdvancedPID)专属参数 ===
+    float pidPMin = 0.15f;               // P增益下限(远距离)
+    float pidPMax = 0.6f;                // P增益上限(近距离)
+    float pidPSlope = 1.0f;              // 距离-P增益曲线斜率
+    float pidD = 0.007f;                 // 微分系数
+    float pidI = 0.01f;                  // 积分系数
+    float derivativeFilterAlpha = 0.2f;  // D项滤波系数
+    float adaptivePGainRate = 0.03f;     // 动态P增益变化率
+    float dTermScale = 0.3f;             // D项缩放因子
+    float integralLimit = 100.0f;        // 积分限幅
+    float integralRate = 1.0f;           // 积分速率
+    float pGainRampInitialScale = 0.6f;  // 锁定瞬间P增益初始缩放
+    float pGainRampDuration = 0.5f;      // P增益渐入时长(秒)
+
     float deadZonePixels = 5.0f;
     float targetYOffset = 0.0f;
-    float derivativeFilterAlpha = 0.2f;
     // 濡ゅ倹顭囨鍢滻D闁告瑯鍨甸惃鐔煎矗閸屾稒娈堕柨娑樼墕椤曨喗鎯旈弬鍓х懇濞戞挻鐡岻D闁汇劌鍩edict闁告粌顔慳te闁?
-    float adaptivePGainRate = 0.03f;      // 闁煎浜埀顒€鍊哥花鐫靛褏鍋熷▔顓㈠矗濡搫顕ч柣婊冩祫缁辨瑧鈧數鎳撶花鍙夌▔閹捐尙鐟筆ID闁汇劌鍩edict闁?
-    float dTermScale = 0.3f;              // D濡炪倕婀辩紓澶愬绩閹勭閻庢稒鍔х槐娆戔偓鐢垫嚀缁ㄥ弶绋夐幘鑼懝PID闁汇劌澧攁te闁?
     // 婵炲鐓夌槐浼存嚊椤忓牃鍋撻崒姘卞畨濠⒀呭仧濞夘參濡存担绋垮耿閻忓繑姊瑰ù鏍ь煥閵堝棗鐨鹃柕鍡曟祰閻戯箓宕ｅΟ娲绘⒕婵?30闁稿秴绻掔粈?闁靛棔娴囬拏瀣⒔閹邦剛鐣?atan2)濠殿喖顑囩划鎾诲触椤栨粍鏆忛柨娑樿嫰閸庢碍绋夐幘鑼懝PID濞戞挴鍋撻柡宥囨焿閸ゆ粓宕濋妸銊х閻?
     
     ControllerType controllerType = ControllerType::WindowsAPI;
@@ -141,10 +142,6 @@ struct MouseControllerConfig {
     int autoTriggerMoveCompensation = 0;
     int targetSwitchDelayMs = 500;
     float targetSwitchTolerance = 0.15f;
-    float integralLimit = 100.0f;
-    float integralRate = 1.0f;             // 缂佸鍨伴崹搴ㄦ焻閻斿搫鑺崇紒顖滅帛閺?
-    float pGainRampInitialScale = 0.6f;
-    float pGainRampDuration = 0.5f;
     // DerivativePredictor配置
     bool useDerivativePredictor = false; // 默认关，避免与 Smith/AdaptivePID 叠加
     float predictionWeightX = 0.5f;
@@ -187,15 +184,6 @@ struct MouseControllerConfig {
     float oneEuroBeta = 0.007f;
     float oneEuroDCutoff = 1.0f;
 
-
-    // SlewRate控制器（限速平滑趋近）
-    bool slewRateEnabled = false;
-    float slewRateOutputGain = 0.25f;
-    float slewRateResponseSmoothing = 0.0008f;
-    float slewRateApproachDamping = 5.0f;
-    float slewRateUpdateIntervalMs = 5.0f;
-    float slewRateNormalizationScale = 5.0f;
-
     // 自适应PID控制器（位置式+自适应积分增益+积分死区+双重抗饱和）
     float adaptivePidKp = 1.0f;                    // 比例增益
     float adaptivePidKi = 0.1f;                    // 积分增益
@@ -206,6 +194,27 @@ struct MouseControllerConfig {
     float adaptivePidIntegralGainThreshold = 50.0f; // 积分自适应阈值
     float adaptivePidIntegralGainRate = 0.015f;    // 积分自适应速率
     float adaptivePidOutputLimit = 10.0f;          // 输出限幅
+
+    // 目标选择评分权重（score = wDist·distScore + wConf·conf + wClass·classPriority）
+    // 默认值与原硬编码 0.6/0.4 行为一致；置 wClass=0 可退回纯距离+置信度
+    float targetScoreWeightDist = 0.6f;
+    float targetScoreWeightConf = 0.4f;
+    float targetScoreWeightClass = 0.3f;
+    std::vector<float> targetClassPriority;        // 下标=classId, 值=优先级倍数(缺省 1.0)
+
+    // 速度前馈增益（标准 feedforward）：move += velocityFeedforward * targetVelocity * dt
+    // 消除匀速移动目标的跟踪滞后；0=关闭
+    float velocityFeedforward = 0.0f;
+
+    // 实时目标速度增益调度（gain scheduling）：
+    // 目标移动越快 → Kp/Kd 放大, 移动越慢/静止 → 缩小(防抖)。仅作用于 AdaptivePID 分支。
+    bool adaptiveSpeedScheduleEnabled = false;
+    float adaptiveSpeedLoSpeed = 60.0f;    // px/s: 低于此档按低速缩放
+    float adaptiveSpeedHiSpeed = 180.0f;   // px/s: 高于此档按高速缩放
+    float adaptiveSpeedScaleLoKp = 0.7f;   // 低速 Kp 缩放
+    float adaptiveSpeedScaleLoKd = 0.7f;   // 低速 Kd 缩放
+    float adaptiveSpeedScaleHiKp = 1.6f;   // 高速 Kp 缩放
+    float adaptiveSpeedScaleHiKd = 1.4f;   // 高速 Kd 缩放
 
     // 连续瞄准与弹道控制
     bool continuousAimEnabled = false;
@@ -227,35 +236,23 @@ struct MouseControllerConfig {
     float ghostNoiseFreq = 0.8f;            // Perlin闁革綆浜滈敍鎰紣閹寸姴鑺?
     
     // 濠㈣埖鐗犻崕纰D闁告瑥鍊归弳鐔兼晬閸ь湳d_x64.lib闁?
-    float externalKpX = 1.5f;                  // X閺夌偛鐡ㄩ惁顔界瑹鐎ｎ剟鍏囬柡?
+    float externalKpX = 25.0f;                  // X閺夌偛鐡ㄩ惁顔界瑹鐎ｎ剟鍏囬柡?
     float externalKiX = 0.0f;                  // X閺夌偛顕ⅶ闁告帒妫涢柈鎾极?
-    float externalKdX = 1.5f;                  // X閺夌偞娼欐禍鏇㈠礆閸℃瑩鍏囬柡?
-    float externalKpY = 1.5f;                  // Y閺夌偛鐡ㄩ惁顔界瑹鐎ｎ剟鍏囬柡?
+    float externalKdX = 25.0f;                  // X閺夌偞娼欐禍鏇㈠礆閸℃瑩鍏囬柡?
+    float externalKpY = 30.0f;                  // Y閺夌偛鐡ㄩ惁顔界瑹鐎ｎ剟鍏囬柡?
     float externalKiY = 0.0f;                  // Y閺夌偛顕ⅶ闁告帒妫涢柈鎾极?
-    float externalKdY = 1.5f;                  // Y閺夌偞娼欐禍鏇㈠礆閸℃瑩鍏囬柡?
-    float externalPredictX = 1.0f;             // X閺夌偞鎸抽。鈺伱圭€ｎ亜妫橀柡?
-    float externalPredictY = 1.0f;             // Y閺夌偞鎸抽。鈺伱圭€ｎ亜妫橀柡?
-    float externalRateX = 0.3f;                // X閺夌偞鎸抽崳浼村冀妞嬪骸鑺?
-    float externalRateY = 0.3f;                // Y閺夌偞鎸抽崳浼村冀妞嬪骸鑺?
+    float externalKdY = 30.0f;                  // Y閺夌偞娼欐禍鏇㈠礆閸℃瑩鍏囬柡?
+    float externalPredictX = 2.0f;             // X閺夌偞鎸抽。鈺伱圭€ｎ亜妫橀柡?
+    float externalPredictY = 0.0f;             // Y閺夌偞鎸抽。鈺伱圭€ｎ亜妫橀柡?
+    float externalRateX = 0.15f;                // X閺夌偞鎸抽崳浼村冀妞嬪骸鑺?
+    float externalRateY = 0.1f;                // Y閺夌偞鎸抽崳浼村冀妞嬪骸鑺?
     float externalKiMode = 1.0f;               // 缂佸鍨伴崹搴∥熼垾宕囩
     float externalKpLimit = 9900.0f;           // P濡炪倕缍婂娲嵁?
     float externalKiLimit = 9900.0f;           // I濡炪倕缍婂娲嵁?
     float externalKdLimit = 9900.0f;           // D濡炪倕缍婂娲嵁?
     float externalOutputLimit = 0.0f;          // 閺夊牊鎸搁崵顓㈡⒔閹邦剛鐣介柨?=濞戞挸绉瑰娲嵁閸滃啰绀?
-    float externalKiRate = 0.05f;              // 缂佸鍨伴崹搴ㄦ焻閻斿搫鑺?
+    float externalKiRate = 0.005f;              // 缂佸鍨伴崹搴ㄦ焻閻斿搫鑺?
     float externalKiDeadband = 0.5f;           // 缂佸鍨伴崹搴☆潰鐠囨彃闅?
-
-    // aim 闁硅矇鍐ㄧ厬闁革絻鍔屽顒勫极鐢喚绀勫褏鍋ら崳鍝勵嚕瀵ゆ换D+閺夆晜鍔曟慨鈺傦紣閸曨剛銈?闁哄苯绻戦悘鍕闯椤忓嫸绱ｉ柨娑樿嫰閻ｎ剟寮€电顣奸柨?
-    float aimKp = 0.6f;                        // 婵絾鏌х欢銉︽櫠閻愬灚鎶?
-    float aimKi = 0.01f;                       // 缂佸鍨伴崹搴㈡櫠閻愬灚鎶?
-    float aimKd = 0.007f;                      // 鐎甸偊鍠栭崹搴㈡櫠閻愬灚鎶?
-    bool  aimNoiseEnabled = false;             // 闁哄嫷鍨伴幆渚€宕ラ婊勬殢濞存粏娅ｇ悮顐﹀礌閺嶃劌顫嶉柛鏃戠厜缁辨瑩寮昏箛鏃備簻闁革綆浜滈敍鎰版晬?
-    float aimNoiseAmplitude = 2.0f;            // 闁革綆浜滈敍鎰扮嵁閸涱厼顔婇柨娑樼墕閸庢氨妲愰悪鍛濞?aimNoiseEnabled=true 闁哄啫澧庨弫鎾诲极閸剛绀?
-    float aimPredictionWeightX = 0.3f;         // X閺夌偞鎸抽。鈺伱圭€ｎ偅缍€闂?
-    float aimPredictionWeightY = 0.1f;         // Y閺夌偞鎸抽。鈺伱圭€ｎ偅缍€闂?
-    float aimRampTime = 0.3f;                  // 婵炴挻鍔曢崣鍡涘籍閸洘锛熼柨娑樼墢椤鏁嶇仦鑲╃煠 aimInitScale 闁?1.0闁?
-    float aimInitScale = 0.6f;                 // 闁告帗绻傞～鎰綇閹惧啿姣夌紓鍌楁櫆閺備線鏁?-1闁挎稑鏈粭搴ㄥ礂閵夈劍宕抽柣鎰缁?
-    float aimOutputMax = 128.0f;               // 闁哄牃鍋撳鍫嗗棛缈婚柛鎴濇惈缁犳瑦鎯?
 
     // 濠㈣埖纰嶇€垫岸寮介崶顏嗏偓娲触閸絾瀚归棅顏嶄簼濞煎牓鏌?
     float trackingWeightIou = 0.4f;       // IoU閻犵儤绻勯‖鍥级閸愵喖娅?
@@ -274,6 +271,13 @@ struct MouseControllerConfig {
     // 闁哄啫鐖煎Λ鍧楁儎缁嬪灝褰犵紒澶庮嚙婵晠鏌婂鍥╂瀭闁挎稑鐗嗛幎姘舵偝閸ヮ€宕戦崠锛勭
     bool enableTimeBasedMovement = true;       // 闁哄嫷鍨伴幆渚€宕ラ婊勬殢闁哄啫鐖煎Λ鍧楁儎缁嬪灝褰犵紒澶庮嚙婵晠鏁嶉崼婵囧闁绘粌娲╄棢闁稿灏呯槐?
     float targetFrameRate = 60.0f;             // 闁烩晩鍠楅悥锝囨暜瑜忓濂稿春閸濆嫬娅欓柨娑樼墢閺併倖绂嶆惔銈庡悁缂佺姵顨嗗鍌炴⒒閺夋垶绀堥悗娑欏姧缁?
+
+    // 开环人形轨迹（输出整形层）：加速起步→峰值速度→减速接近→(可能的)小幅过冲回正
+    // 叠加横向噪声 = 真人手感。依赖 trajectoryModelPath 的统计模型文件；
+    // 模型缺失/加载失败时回退默认单峰速度包络。
+    bool enableHumanTrajectory = false;
+    std::string trajectoryModelPath;           // 统计模型文件路径（YoloAim 训练的 JSON）
+    int trajectoryPoints = 25;                 // 轨迹离散点数（每点一帧位移增量）
 
 };
 

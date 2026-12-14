@@ -322,14 +322,6 @@ struct yolo_detector_filter : public filter_data, public std::enable_shared_from
 		float oneEuroBeta = 0.007f;
 		float oneEuroDCutoff = 1.0f;
 
-		// SlewRate控制器（限速平滑趋近）
-		bool slewRateEnabled = false;
-		float slewRateOutputGain = 0.25f;
-		float slewRateResponseSmoothing = 0.0008f;
-		float slewRateApproachDamping = 5.0f;
-		float slewRateUpdateIntervalMs = 5.0f;
-		float slewRateNormalizationScale = 5.0f;
-
 		// 自适应PID控制器（位置式+自适应积分增益+积分死区+双重抗饱和）
 		float adaptivePidKp = 1.0f;
 		float adaptivePidKi = 0.1f;

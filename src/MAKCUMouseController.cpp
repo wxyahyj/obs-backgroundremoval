@@ -1,6 +1,9 @@
 #ifdef _WIN32
 
 #include "MAKCUMouseController.hpp"
+#include <thread>
+#include <chrono>
+#include <vector>
 #include <obs-module.h>
 #include <plugin-support.h>
 
@@ -161,6 +164,70 @@ bool MAKCUMouseController::testCommunication()
     } catch (...) {
         return false;
     }
+}
+
+std::vector<std::string> MAKCUMouseController::listAvailablePorts()
+{
+    std::vector<std::string> ports;
+    try {
+        auto devices = makcu::Device::findDevices();
+        for (const auto& d : devices) {
+            if (!d.port.empty()) {
+                ports.push_back(d.port);
+            }
+        }
+    } catch (const std::exception& e) {
+        obs_log(LOG_ERROR, "[MAKCU] 枚举设备异常: %s", e.what());
+    }
+    return ports;
+}
+
+MAKCUMouseController::MoveTestResult MAKCUMouseController::runMoveTest()
+{
+    MoveTestResult r;
+    r.port = portName;
+    r.baudRate = baudRate;
+    r.connected = connected_.load(std::memory_order_acquire);
+    if (!r.connected) {
+        return r;
+    }
+
+    try {
+        // 设备信息(部分固件不支持, 失败不影响测试)
+        try {
+            auto info = device_.getDeviceInfo();
+            r.vid = info.vid;
+            r.pid = info.pid;
+            r.description = info.description;
+        } catch (...) {
+        }
+
+        r.version = device_.getVersion();
+        r.versionOk = !r.version.empty();
+
+        // 真实移动测试: 画一个 12 帧的 Z 字。逐帧检查 mouseMove 返回值。
+        // 固件若因波特率/供电/接线问题僵死, 这里会表现为 okFrames 明显小于 sentFrames。
+        static const int kPattern[12][2] = {
+            {  6,  0}, {  6,  4}, {  0,  4}, {  0,  0},
+            {  6,  0}, {  6, -4}, {  0, -4}, {  0,  0},
+            {  4,  0}, {  4,  3}, {  0,  0}, {  0,  0},
+        };
+        const int kStepMs = 12;  // 约 0.15s 完成, 足够短不打断用户
+        for (int i = 0; i < 12; ++i) {
+            bool ok = device_.mouseMove(kPattern[i][0], kPattern[i][1]);
+            r.sentFrames++;
+            if (ok) r.okFrames++; else r.failFrames++;
+            std::this_thread::sleep_for(std::chrono::milliseconds(kStepMs));
+        }
+
+        obs_log(LOG_INFO, "[MAKCU] 移动测试: port=%s baud=%d ver=%s 帧 %d/%d 成功",
+            portName.c_str(), baudRate, r.version.c_str(), r.okFrames, r.sentFrames);
+    } catch (const std::exception& e) {
+        obs_log(LOG_ERROR, "[MAKCU] 移动测试异常: %s", e.what());
+        connected_.store(false);
+        r.connected = false;
+    }
+    return r;
 }
 
 #endif

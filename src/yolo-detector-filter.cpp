@@ -47,6 +47,7 @@
 #include "CrosshairDetector.hpp"
 #include "models/DmlPreprocessor.h"
 #include "udp/UdpReceiver.h"
+#include "ndi/NdiReceiver.h"
 
 // 目标重识别结构体
 struct LostTarget {
@@ -123,6 +124,7 @@ struct yolo_detector_filter : public filter_data, public std::enable_shared_from
 	float nmsThreshold;
 	int targetClassId;
 	std::vector<int> targetClasses;
+	std::vector<float> targetClassPriority;  // 与 targetClasses 同序, 每类优先级倍数(缺省1.0)
 	int inferenceIntervalFrames;
 
 	bool showBBox;
@@ -369,7 +371,7 @@ std::atomic<int> framesSubmitted{0};
 	static const int MAX_CONFIGS = 5;
 
     // 全局标准PID参数（独立于各配置）
-    int algorithmTypeGlobal;  // 0=高级PID, 1=动态PID
+    int algorithmTypeGlobal;  // 0=AdvancedPID, 1=AiModPID (旧值 0~3 读入时归一)
     
     // 动态FOV参数
     float dynamicFovShrinkPercent;      // 缩放百分比 (0.1-1.0)
@@ -394,7 +396,6 @@ std::atomic<int> framesSubmitted{0};
 		int screenOffsetY;
 		int screenWidth;
 		int screenHeight;
-		float derivativeFilterAlpha;
 		float adaptivePGainRate;       // 自适应P增益变化率
 		float dTermScale;              // D项缩放因子
 		float targetYOffset;
@@ -418,10 +419,6 @@ std::atomic<int> framesSubmitted{0};
 		int triggerDurationRandomMax;
 		int triggerMoveCompensation;
 		// 积分参数
-		float integralLimit;
-		float integralRate;
-		float pGainRampInitialScale;
-		float pGainRampDuration;
 		// DerivativePredictor参数
 		bool useDerivativePredictor;
 		float predictionWeightX;
@@ -462,13 +459,6 @@ std::atomic<int> framesSubmitted{0};
 		float oneEuroMinCutoff;
 		float oneEuroBeta;
 		float oneEuroDCutoff;
-		// SlewRate控制器参数
-		bool slewRateEnabled;
-		float slewRateOutputGain;
-		float slewRateResponseSmoothing;
-		float slewRateApproachDamping;
-		float slewRateUpdateIntervalMs;
-		float slewRateNormalizationScale;
 		// 自适应PID控制器参数
 		float adaptivePidKp;
 		float adaptivePidKi;
@@ -479,6 +469,29 @@ std::atomic<int> framesSubmitted{0};
 		float adaptivePidIntegralGainThreshold;
 		float adaptivePidIntegralGainRate;
 		float adaptivePidOutputLimit;
+		float derivativeFilterAlpha;
+		float integralLimit;
+		float integralRate;
+		float pGainRampInitialScale;
+		float pGainRampDuration;
+		// 目标选择评分权重（距离/置信度/类别优先级）
+		float targetScoreWeightDist;
+		float targetScoreWeightConf;
+		float targetScoreWeightClass;
+		// 速度前馈增益: move += kff * targetVelocity * dt
+		float velocityFeedforward;
+		// 实时目标速度增益调度（gain scheduling）
+		bool adaptiveSpeedScheduleEnabled;
+		float adaptiveSpeedLoSpeed;
+		float adaptiveSpeedHiSpeed;
+		float adaptiveSpeedScaleLoKp;
+		float adaptiveSpeedScaleLoKd;
+		float adaptiveSpeedScaleHiKp;
+		float adaptiveSpeedScaleHiKd;
+		// 开环人形轨迹（输出整形层）
+		bool enableHumanTrajectory;
+		std::string trajectoryModelPath;
+		int trajectoryPoints;
 		// 持续自瞄和自动压枪参数
 		bool continuousAimEnabled;
 		bool autoRecoilControlEnabled;
@@ -522,9 +535,6 @@ std::atomic<int> framesSubmitted{0};
 			screenOffsetY = 0;
 			screenWidth = 0;
 			screenHeight = 0;
-			derivativeFilterAlpha = 0.2f;
-			adaptivePGainRate = 0.03f;
-			dTermScale = 0.3f;
 			targetYOffset = 0.0f;
 			controllerType = 0;
 			makcuPort = "COM5";
@@ -546,10 +556,6 @@ std::atomic<int> framesSubmitted{0};
 			triggerDurationRandomMax = 0;
 			triggerMoveCompensation = 0;
 			// 积分参数默认值
-			integralLimit = 100.0f;
-			integralRate = 1.0f;
-			pGainRampInitialScale = 0.6f;
-			pGainRampDuration = 0.5f;
 			predictionWeightX = 0.3f;
 		predictionWeightY = 0.1f;
 useDerivativePredictor = false;
@@ -586,13 +592,6 @@ useDerivativePredictor = false;
 			oneEuroMinCutoff = 1.0f;
 			oneEuroBeta = 0.007f;
 			oneEuroDCutoff = 1.0f;
-			// SlewRate控制器默认值
-			slewRateEnabled = false;
-			slewRateOutputGain = 0.25f;
-			slewRateResponseSmoothing = 0.0008f;
-			slewRateApproachDamping = 5.0f;
-			slewRateUpdateIntervalMs = 5.0f;
-			slewRateNormalizationScale = 5.0f;
 			// 自适应PID控制器默认值
 			adaptivePidKp = 1.0f;
 			adaptivePidKi = 0.1f;
@@ -665,25 +664,7 @@ useDerivativePredictor = false;
 	float externalKiRate;
 	float externalKiDeadband;
 
-	// aim 控制器全局参数
-	float aimKp;
-	float aimKi;
-	float aimKd;
-	bool  aimNoiseEnabled;
-	float aimNoiseAmplitude;
-	float aimPredictionWeightX;
-	float aimPredictionWeightY;
-	float aimRampTime;
-	float aimInitScale;
-float aimOutputMax;
 
-		// SlewRate控制器全局参数
-	bool  slewRateEnabled;
-	float slewRateOutputGain;
-	float slewRateResponseSmoothing;
-	float slewRateApproachDamping;
-	float slewRateUpdateIntervalMs;
-	float slewRateNormalizationScale;
 
 	// 自适应PID控制器全局参数
 	float adaptivePidKp;
@@ -695,6 +676,24 @@ float aimOutputMax;
 	float adaptivePidIntegralGainThreshold;
 	float adaptivePidIntegralGainRate;
 	float adaptivePidOutputLimit;
+	// 目标选择评分权重（距离/置信度/类别优先级）
+	float targetScoreWeightDist = 0.6f;
+	float targetScoreWeightConf = 0.4f;
+	float targetScoreWeightClass = 0.3f;
+	// 速度前馈增益: move += kff * targetVelocity * dt
+	float velocityFeedforward = 0.0f;
+	// 实时目标速度增益调度（gain scheduling）
+	bool adaptiveSpeedScheduleEnabled = false;
+	float adaptiveSpeedLoSpeed = 60.0f;
+	float adaptiveSpeedHiSpeed = 180.0f;
+	float adaptiveSpeedScaleLoKp = 0.7f;
+	float adaptiveSpeedScaleLoKd = 0.7f;
+	float adaptiveSpeedScaleHiKp = 1.6f;
+	float adaptiveSpeedScaleHiKd = 1.4f;
+	// 开环人形轨迹（输出整形层）
+	bool enableHumanTrajectory = false;
+	std::string trajectoryModelPath;
+	int trajectoryPoints = 25;
 
 		// 准星检测器
 	CrosshairDetector crosshairDetector;
@@ -714,6 +713,12 @@ float aimOutputMax;
 	std::unique_ptr<UdpReceiver> udpReceiver;
 	int udpFrameWidth = 0, udpFrameHeight = 0; // 最近 UDP 解码帧尺寸
 
+	// === NDI 直收通道 (双机作战: 主机推 NDI → 辅机直收, 同样绕过 OBS 渲染) ===
+	bool ndiEnabled = false;
+	std::string ndiSourceName;      // 空 = 自动连第一个发现的源
+	std::unique_ptr<NdiReceiver> ndiReceiver;
+	int ndiFrameWidth = 0, ndiFrameHeight = 0;
+
 	// 控制器检测同步门控: 只在推理结果 generation 变化 (或清空) 时 setDetectionsWithFrameSize,
 	// 让 controller 感知真实检测新鲜度 (双机低检测帧率下输出衰减防振荡).
 	uint64_t lastControllerDetectionsGeneration_ = 0;
@@ -728,6 +733,7 @@ float aimOutputMax;
 bool publishFrameToInference(yolo_detector_filter *filter, const cv::Mat &frame, int width, int height,
 			     int frameCropX, int frameCropY, int frameCropWidth, int frameCropHeight);
 void startUdpReceiver(yolo_detector_filter *filter);
+void startNdiReceiver(yolo_detector_filter *filter);
 void drawDetectionsOnFloatingFrame(yolo_detector_filter *filter);
 
 static void renderDetectionBoxes(yolo_detector_filter *filter, uint32_t frameWidth, uint32_t frameHeight);
@@ -742,6 +748,24 @@ static bool testMAKCUConnection(obs_properties_t *props, obs_property_t *propert
 #ifdef _WIN32
 static bool saveConfigCallback(obs_properties_t *props, obs_property_t *property, void *data);
 static bool loadConfigCallback(obs_properties_t *props, obs_property_t *property, void *data);
+
+// UTF-8 → UTF-16。源码里的中文字面量是 UTF-8, 而 MessageBoxA 按 ANSI(GBK) 解释,
+// 在非中文区域设置的 Windows 上会显示乱码。统一走 MessageBoxW 避免。
+static std::wstring utf8ToWide(const std::string& s)
+{
+    if (s.empty()) return std::wstring();
+    int need = MultiByteToWideChar(CP_UTF8, 0, s.c_str(), (int)s.size(), nullptr, 0);
+    if (need <= 0) return std::wstring();
+    std::wstring w((size_t)need, L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, s.c_str(), (int)s.size(), &w[0], need);
+    return w;
+}
+
+// 统一的弹出入口: 内部转宽字符后调 MessageBoxW, 中文在任何区域设置下都正常。
+static void showMessageBox(const std::string& text, const std::string& title, UINT flags)
+{
+    MessageBoxW(NULL, utf8ToWide(text).c_str(), utf8ToWide(title).c_str(), flags);
+}
 #endif
 
 
@@ -809,6 +833,61 @@ obs_properties_t *yolo_detector_filter_properties(void *data)
 					snprintf(status, sizeof(status), "已禁用");
 				}
 				obs_property_set_description(udpStatusProp, status);
+			}
+		}
+	}
+
+	obs_properties_add_group(props, "ndi_receiver_group", "NDI 直收通道 (双机作战)", OBS_GROUP_NORMAL, nullptr);
+	{
+		obs_property_t *ndiEnabledProp = obs_properties_add_bool(
+			props, "ndi_enabled",
+			NdiReceiver::isCompiledIn() ? "启用 NDI 直收 (绕过 OBS 渲染)"
+						    : "启用 NDI 直收 (本版本未编译 NDI 支持)");
+		obs_property_set_long_description(ndiEnabledProp,
+			"直接从网络上接收 NDI 画面喂给检测器, 不经过 OBS 渲染管线, 延迟最低。\n\n"
+			"主机端: 装 NDI Tools 用 Screen Capture 输出, 或 OBS 装 obs-ndi 后开启 NDI 输出。\n"
+			"辅机端: 需安装 NDI Runtime (随 NDI Tools 附带)。\n\n"
+			"开启后本滤镜的 OBS 画面输出被跳过, 画面显示在浮动窗口中。\n"
+			"注意: 与「UDP 直收」互斥, 同时开启时 UDP 优先。");
+#ifndef HAVE_NDI_SDK
+		obs_property_set_enabled(ndiEnabledProp, false);
+#endif
+	}
+
+	obs_property_t *ndiSourceProp = obs_properties_add_text(
+		props, "ndi_source_name", "NDI 源名 (留空=自动连第一个)", OBS_TEXT_DEFAULT);
+	obs_property_set_long_description(ndiSourceProp,
+		"填主机 NDI 输出的名字, 例如 \"DESKTOP-ABC (Screen Capture)\"。\n"
+		"留空则自动连接发现到的第一个源。\n"
+		"改完源名需要重新触发一次设置保存才会重连。");
+
+	obs_property_t *ndiStatusProp = obs_properties_add_text(props, "ndi_status", "NDI 状态", OBS_TEXT_INFO);
+	{
+		if (data) {
+			auto *ptr = static_cast<std::shared_ptr<yolo_detector_filter> *>(data);
+			if (ptr && *ptr) {
+				auto &tf = *ptr;
+				char status[320];
+				if (!NdiReceiver::isCompiledIn()) {
+					snprintf(status, sizeof(status),
+						 "不可用: 本版本未编译 NDI 支持 (需 -DENABLE_NDI=ON + NDI SDK)");
+				} else if (tf->ndiEnabled && tf->ndiReceiver && tf->ndiReceiver->isRunning()) {
+					snprintf(status, sizeof(status),
+						 "运行中: %dx%d @ %.1f fps | 收 %llu 帧 | 延迟 %.1f ms\n源: %s",
+						 tf->ndiReceiver->frameWidth(), tf->ndiReceiver->frameHeight(),
+						 tf->ndiReceiver->fps(),
+						 (unsigned long long)tf->ndiReceiver->receivedFrames(),
+						 tf->ndiReceiver->lastLatencyMs(),
+						 tf->ndiReceiver->connectedSource().c_str());
+				} else if (tf->ndiEnabled) {
+					snprintf(status, sizeof(status), "未运行: %s",
+						 (tf->ndiReceiver && !tf->ndiReceiver->lastError().empty())
+							 ? tf->ndiReceiver->lastError().c_str()
+							 : "未启动");
+				} else {
+					snprintf(status, sizeof(status), "已禁用");
+				}
+				obs_property_set_description(ndiStatusProp, status);
 			}
 		}
 	}
@@ -1050,19 +1129,19 @@ obs_properties_t *yolo_detector_filter_properties(void *data)
 		obs_property_set_long_description(baudRateList, "MAKCU串口波特率");
 
 		snprintf(propName, sizeof(propName), "p_min_%d", i);
-		obs_property_t *pMinProp = obs_properties_add_float_slider(props, propName, "P最小值", 0.00, 1.00, 0.01);
-		obs_property_set_long_description(pMinProp, "最小比例增益，远距离时使用");
+		obs_property_t *pMinProp = obs_properties_add_float_slider(props, propName, "P最小值(远距离)", 0.00, 10.0, 0.01);
+		obs_property_set_long_description(pMinProp, "远距离时使用的比例增益。距离越远增益越低(防过冲); 这是速度最「闷」的一端。建议只调 P最大值。");
 		snprintf(propName, sizeof(propName), "p_max_%d", i);
-		obs_property_t *pMaxProp = obs_properties_add_float_slider(props, propName, "P最大值", 0.00, 1.00, 0.01);
-		obs_property_set_long_description(pMaxProp, "最大比例增益，近距离时使用");
+		obs_property_t *pMaxProp = obs_properties_add_float_slider(props, propName, "P最大值(近距离)", 0.00, 10.0, 0.01);
+		obs_property_set_long_description(pMaxProp, "★ 调这个就够了。近距离(准星快贴上目标)时使用的增益, 直接决定跟随速度。\n\n注意: P最小值 和 P最大值 不要设成同一个值 —— 两者相等会让「动态P增益」(近快远慢的智能调节)完全失效, 变成恒定P —— 表现为「怎么调都一样」。\n默认: 远 0.15 / 近 0.6");
 		snprintf(propName, sizeof(propName), "p_slope_%d", i);
 		obs_property_t *pSlopeProp = obs_properties_add_float_slider(props, propName, "P增长斜率", 0.00, 10, 0.01);
 		obs_property_set_long_description(pSlopeProp, "距离-增益曲线斜率，控制P值随距离变化的敏感度");
 		snprintf(propName, sizeof(propName), "d_%d", i);
-		obs_property_t *dProp = obs_properties_add_float_slider(props, propName, "微分系数", 0.0, 2.0, 0.01);
+		obs_property_t *dProp = obs_properties_add_float_slider(props, propName, "微分系数", 0.0, 10.0, 0.01);
 		obs_property_set_long_description(dProp, "微分增益，控制对误差变化率的响应。值越大响应越快但容易抖动，值越小越平滑但锁定感弱。注意：改回原来的计算方式后，数值范围已调整");
 		snprintf(propName, sizeof(propName), "i_%d", i);
-		obs_property_t *iProp = obs_properties_add_float_slider(props, propName, "积分系数", 0.0, 0.1, 0.001);
+		obs_property_t *iProp = obs_properties_add_float_slider(props, propName, "积分系数", 0.0, 2.0, 0.001);
 		obs_property_set_long_description(iProp, "积分增益，用于消除稳态误差。值越大消除误差越快但容易超调，值越小越稳定但可能有残留误差");
 		snprintf(propName, sizeof(propName), "derivative_filter_alpha_%d", i);
 		obs_property_t *derivFilterProp = obs_properties_add_float_slider(props, propName, "微分滤波系数", 0.01, 1.00, 0.01);
@@ -1075,6 +1154,22 @@ obs_properties_t *yolo_detector_filter_properties(void *data)
 		snprintf(propName, sizeof(propName), "d_term_scale_%d", i);
 		obs_property_t *dScaleProp = obs_properties_add_float_slider(props, propName, "D项缩放因子", 0.0, 1.0, 0.01);
 		obs_property_set_long_description(dScaleProp, "D项缩放因子（对应专业PID的采样率），值越大D项影响越大");
+
+		snprintf(propName, sizeof(propName), "integral_limit_%d", i);
+		obs_property_t *intLimitProp = obs_properties_add_float_slider(props, propName, "积分限幅", 1.0, 500.0, 1.0);
+		obs_property_set_long_description(intLimitProp, "积分项的上下限。防止积分饱和导致持续过冲; 目标长时间偏离时尤其重要");
+
+		snprintf(propName, sizeof(propName), "integral_rate_%d", i);
+		obs_property_t *intRateProp = obs_properties_add_float_slider(props, propName, "积分速率", 0.0, 5.0, 0.01);
+		obs_property_set_long_description(intRateProp, "积分累加速度。越大消除稳态误差越快, 但过大易超调");
+
+		snprintf(propName, sizeof(propName), "p_gain_ramp_initial_scale_%d", i);
+		obs_property_t *pRampScaleProp = obs_properties_add_float_slider(props, propName, "锁定瞬间P缩放", 0.1, 2.0, 0.05);
+		obs_property_set_long_description(pRampScaleProp, "刚锁定目标瞬间把P乘上的系数。1.0=不缩放; 调低可避免抢过头, 调高更激进");
+
+		snprintf(propName, sizeof(propName), "p_gain_ramp_duration_%d", i);
+		obs_property_t *pRampDurProp = obs_properties_add_float_slider(props, propName, "P渐入时长(秒)", 0.0, 2.0, 0.05);
+		obs_property_set_long_description(pRampDurProp, "P从「锁定瞬间P缩放」线性过渡到 1.0 所需时间。0=瞬间完成(无渐入)");
 
 		snprintf(propName, sizeof(propName), "target_y_offset_%d", i);
 		obs_property_t *targetYOffsetProp = obs_properties_add_float_slider(props, propName, "Y轴目标偏移(%)", -50.0, 50.0, 1.0);
@@ -1149,20 +1244,6 @@ obs_properties_t *yolo_detector_filter_properties(void *data)
 		obs_properties_add_group(props, propName, "自动扳机", OBS_GROUP_CHECKABLE, autoTriggerProps);
 
 		// 积分参数设置
-		snprintf(propName, sizeof(propName), "integral_limit_%d", i);
-		obs_property_t *integralLimitProp = obs_properties_add_float_slider(props, propName, "积分限幅", 0.0, 500.0, 1.0);
-		obs_property_set_long_description(integralLimitProp, "积分项上限，防止积分饱和");
-		snprintf(propName, sizeof(propName), "integral_rate_%d", i);
-		obs_property_t *integralRateProp = obs_properties_add_float_slider(props, propName, "积分速率", 0.0, 2.0, 0.1);
-		obs_property_set_long_description(integralRateProp, "积分增长速率系数，值越大积分越快");
-		snprintf(propName, sizeof(propName), "p_gain_ramp_initial_scale_%d", i);
-		obs_property_t *pGainRampInitialProp = obs_properties_add_float_slider(props, propName, "P-Gain Ramp初始比例", 0.0, 1.0, 0.1);
-		obs_property_set_long_description(pGainRampInitialProp, "P-Gain Ramp初始比例，热键按下初期使用较低的P值");
-		snprintf(propName, sizeof(propName), "p_gain_ramp_duration_%d", i);
-		obs_property_t *pGainRampDurationProp = obs_properties_add_float_slider(props, propName, "P-Gain Ramp持续时间(秒)", 0.0, 2.0, 0.1);
-		obs_property_set_long_description(pGainRampDurationProp, "P-Gain Ramp持续时间，从初始比例过渡到100%的时间");
-
-		// 后坐力控制分组（可折叠）
 		snprintf(propName, sizeof(propName), "recoil_group_%d", i);
 		obs_properties_t *recoilProps = obs_properties_create();
 		snprintf(propName, sizeof(propName), "recoil_strength_%d", i);
@@ -1331,7 +1412,12 @@ obs_properties_t *yolo_detector_filter_properties(void *data)
 		
 	}
 
-	obs_properties_add_button(props, "test_makcu_connection", "测试MAKCU连接", testMAKCUConnection);
+	obs_property_t *testMakcuProp = obs_properties_add_button(props, "test_makcu_connection", "测试 MAKCU 连接 (会移动鼠标)", testMAKCUConnection);
+	obs_property_set_long_description(testMakcuProp,
+		"诊断 MAKCU 连接。点击后会实际发送一串 Z 字形移动指令 —— "
+		"如果光标动了, 说明串口通、固件在执行、接线与供电都正常。\n\n"
+		"测试会复用当前已激活的连接(如果该配置槽已在运行), 不会抢占串口。\n"
+		"弹窗会报告: 串口号 / 波特率 / 固件版本 / VID:PID / 移动帧成功率。");
 
 	obs_properties_add_group(props, "tracking_group", "目标追踪设置", OBS_GROUP_NORMAL, nullptr);
 	obs_property_t *iouThresholdProp = obs_properties_add_float_slider(props, "iou_threshold", "IoU阈值", 0.1, 0.9, 0.05);
@@ -1383,36 +1469,37 @@ obs_properties_t *yolo_detector_filter_properties(void *data)
 	// 页面6: PID参数 - 算法选择放在最上面
 	// 算法选择（全局）
 	obs_property_t *algorithmTypeList = obs_properties_add_list(props, "algorithm_type_global", "控制算法", OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_INT);
-	obs_property_list_add_int(algorithmTypeList, "高级PID (动态P增益)", 0);
-	obs_property_list_add_int(algorithmTypeList, "专业PID (卡尔曼滤波)", 1);
-	obs_property_list_add_int(algorithmTypeList, "aim 控制器 (增量式PID+预测+噪声)", 2);
-	obs_property_list_add_int(algorithmTypeList, "SlewRate (限速平滑趋近)", 3);
-	obs_property_list_add_int(algorithmTypeList, "自适应PID (位置式+自适应积分)", 4);
-	obs_property_set_long_description(algorithmTypeList, "选择控制算法：高级PID包含动态P增益、预测等功能；专业PID内置卡尔曼滤波和自适应增益；aim 控制器集成增量式PID+运动预测+柏林噪声；SlewRate 使用限速平滑趋近+阻尼制动；自适应PID采用位置式PID+自适应积分增益+积分死区+双重抗饱和");
+	obs_property_list_add_int(algorithmTypeList, "高级PID (动态P增益+卡尔曼级联)", 0);
+	obs_property_list_add_int(algorithmTypeList, "AiMod PID (双卡尔曼+atan2限幅)", 1);
+	obs_property_set_long_description(algorithmTypeList,
+		"选择控制算法（与独立版对齐, 仅保留两个）："
+		"高级PID —— 动态P增益(按距离调节) + 自适应D + 卡尔曼输出级联, 响应快、跟随紧；"
+		"AiMod PID —— 双卡尔曼 + atan2限幅 + kp/ki积分自适应, 参数复用下方『卡尔曼PID配置』组(Kp 默认 25/30)。"
+		"两者的滤波与预测器在页面6『预测与滤波』中配置。");
 	obs_property_set_modified_callback(algorithmTypeList, onConfigChanged);
 	
 	// 专业PID参数组
-	obs_properties_add_group(props, "external_pid_group", "专业PID配置", OBS_GROUP_NORMAL, nullptr);
-	obs_property_t *extKpXProp = obs_properties_add_float_slider(props, "external_kp_x", "X轴-Kp", 0.0, 10.0, 0.01);
-	obs_property_set_long_description(extKpXProp, "专业PID X轴比例系数");
+	obs_properties_add_group(props, "external_pid_group", "卡尔曼PID配置 (专业PID / AiModPID 共用)", OBS_GROUP_NORMAL, nullptr);
+	obs_property_t *extKpXProp = obs_properties_add_float_slider(props, "external_kp_x", "X轴-Kp", 0.0, 100.0, 0.01);
+	obs_property_set_long_description(extKpXProp, "卡尔曼PID X轴比例系数");
 	obs_property_t *extKiXProp = obs_properties_add_float_slider(props, "external_ki_x", "X轴-Ki", 0.0, 5.0, 0.001);
-	obs_property_set_long_description(extKiXProp, "专业PID X轴积分系数");
-	obs_property_t *extKdXProp = obs_properties_add_float_slider(props, "external_kd_x", "X轴-Kd", 0.0, 10.0, 0.01);
-	obs_property_set_long_description(extKdXProp, "专业PID X轴微分系数");
-	obs_property_t *extKpYProp = obs_properties_add_float_slider(props, "external_kp_y", "Y轴-Kp", 0.0, 10.0, 0.01);
-	obs_property_set_long_description(extKpYProp, "专业PID Y轴比例系数");
+	obs_property_set_long_description(extKiXProp, "卡尔曼PID X轴积分系数");
+	obs_property_t *extKdXProp = obs_properties_add_float_slider(props, "external_kd_x", "X轴-Kd", 0.0, 100.0, 0.01);
+	obs_property_set_long_description(extKdXProp, "卡尔曼PID X轴微分系数");
+	obs_property_t *extKpYProp = obs_properties_add_float_slider(props, "external_kp_y", "Y轴-Kp", 0.0, 100.0, 0.01);
+	obs_property_set_long_description(extKpYProp, "卡尔曼PID Y轴比例系数");
 	obs_property_t *extKiYProp = obs_properties_add_float_slider(props, "external_ki_y", "Y轴-Ki", 0.0, 5.0, 0.001);
-	obs_property_set_long_description(extKiYProp, "专业PID Y轴积分系数");
-	obs_property_t *extKdYProp = obs_properties_add_float_slider(props, "external_kd_y", "Y轴-Kd", 0.0, 10.0, 0.01);
-	obs_property_set_long_description(extKdYProp, "专业PID Y轴微分系数");
+	obs_property_set_long_description(extKiYProp, "卡尔曼PID Y轴积分系数");
+	obs_property_t *extKdYProp = obs_properties_add_float_slider(props, "external_kd_y", "Y轴-Kd", 0.0, 100.0, 0.01);
+	obs_property_set_long_description(extKdYProp, "卡尔曼PID Y轴微分系数");
 	obs_property_t *extPredictXProp = obs_properties_add_float_slider(props, "external_predict_x", "X轴-预测参数", 0.0, 5.0, 0.01);
-	obs_property_set_long_description(extPredictXProp, "专业PID X轴预测参数");
+	obs_property_set_long_description(extPredictXProp, "卡尔曼PID X轴预测参数");
 	obs_property_t *extPredictYProp = obs_properties_add_float_slider(props, "external_predict_y", "Y轴-预测参数", 0.0, 5.0, 0.01);
-	obs_property_set_long_description(extPredictYProp, "专业PID Y轴预测参数");
+	obs_property_set_long_description(extPredictYProp, "卡尔曼PID Y轴预测参数");
 	obs_property_t *extRateXProp = obs_properties_add_float_slider(props, "external_rate_x", "X轴-采样率", 0.0, 1.0, 0.001);
-	obs_property_set_long_description(extRateXProp, "专业PID X轴采样率");
+	obs_property_set_long_description(extRateXProp, "卡尔曼PID X轴采样率");
 	obs_property_t *extRateYProp = obs_properties_add_float_slider(props, "external_rate_y", "Y轴-采样率", 0.0, 1.0, 0.001);
-	obs_property_set_long_description(extRateYProp, "专业PID Y轴采样率");
+	obs_property_set_long_description(extRateYProp, "卡尔曼PID Y轴采样率");
 	obs_property_t *extKiModeProp = obs_properties_add_int_slider(props, "external_ki_mode", "积分模式", 0, 1, 1);
 	obs_property_set_long_description(extKiModeProp, "积分模式: 0=标准积分, 1=自适应积分");
 	obs_property_t *extKpLimitProp = obs_properties_add_float_slider(props, "external_kp_limit", "P项限幅", 0.0, 10000.0, 1.0);
@@ -1428,45 +1515,6 @@ obs_properties_t *yolo_detector_filter_properties(void *data)
 	obs_property_t *extKiDeadbandProp = obs_properties_add_float_slider(props, "external_ki_deadband", "积分死区", 0.0, 10.0, 0.01);
 	obs_property_set_long_description(extKiDeadbandProp, "误差变化超过此值时重置状态");
 
-	// aim 控制器参数组（增量式PID+运动预测+柏林噪声）
-	// 使用子容器，组可见时子属性自动跟随
-	obs_properties *aimProps = obs_properties_create();
-	obs_property_t *aimKpProp = obs_properties_add_float_slider(aimProps, "aim_kp", "比例增益 Kp", 0.0, 3.0, 0.01);
-	obs_property_set_long_description(aimKpProp, "aim 控制器比例增益，响应速度");
-	obs_property_t *aimKiProp = obs_properties_add_float_slider(aimProps, "aim_ki", "积分增益 Ki", 0.0, 0.5, 0.001);
-	obs_property_set_long_description(aimKiProp, "aim 控制器积分增益，消除稳态误差");
-	obs_property_t *aimKdProp = obs_properties_add_float_slider(aimProps, "aim_kd", "微分增益 Kd", 0.0, 0.2, 0.001);
-	obs_property_set_long_description(aimKdProp, "aim 控制器微分增益，抑制超调");
-	obs_property_t *aimNoiseEnabledProp = obs_properties_add_bool(aimProps, "aim_noise_enabled", "启用人类化抖动");
-	obs_property_set_long_description(aimNoiseEnabledProp, "启用柏林噪声模拟人类操作的自然抖动");
-	obs_property_set_modified_callback(aimNoiseEnabledProp, onConfigChanged);
-	obs_property_t *aimNoiseAmpProp = obs_properties_add_float_slider(aimProps, "aim_noise_amplitude", "噪声幅度", 0.0, 20.0, 0.1);
-	obs_property_set_long_description(aimNoiseAmpProp, "柏林噪声幅度（像素），仅启用抖动时生效");
-	obs_property_t *aimPredWeightXProp = obs_properties_add_float_slider(aimProps, "aim_prediction_weight_x", "X轴预测权重", 0.0, 1.0, 0.01);
-	obs_property_set_long_description(aimPredWeightXProp, "aim 控制器自带运动预测器的X轴权重");
-	obs_property_t *aimPredWeightYProp = obs_properties_add_float_slider(aimProps, "aim_prediction_weight_y", "Y轴预测权重", 0.0, 1.0, 0.01);
-	obs_property_set_long_description(aimPredWeightYProp, "aim 控制器自带运动预测器的Y轴权重");
-	obs_property_t *aimRampTimeProp = obs_properties_add_float_slider(aimProps, "aim_ramp_time", "渐入时间(秒)", 0.0, 2.0, 0.01);
-	obs_property_set_long_description(aimRampTimeProp, "从初始缩放到满输出的过渡时间");
-	obs_property_t *aimInitScaleProp = obs_properties_add_float_slider(aimProps, "aim_init_scale", "初始缩放", 0.0, 1.0, 0.01);
-	obs_property_set_long_description(aimInitScaleProp, "锁定瞬间的输出缩放比例，避免大幅移动");
-	obs_property_t *aimOutputMaxProp = obs_properties_add_float_slider(aimProps, "aim_output_max", "最大输出", 1.0, 500.0, 1.0);
-	obs_property_set_long_description(aimOutputMaxProp, "aim 控制器单帧最大输出幅度");
-obs_properties_add_group(props, "aim_controller_group", "aim 控制器配置", OBS_GROUP_NORMAL, aimProps);
-
-		// SlewRate控制器配置 (全局，算法切换时显示)
-		obs_properties_t *slewRateProps = obs_properties_create();
-		obs_property_t *slewGainProp = obs_properties_add_float_slider(slewRateProps, "slew_rate_output_gain", "输出增益", 0.0f, 3.0f, 0.01f);
-		obs_property_set_long_description(slewGainProp, "基础输出增益系数，默认0.25");
-		obs_property_t *slewSmoothProp = obs_properties_add_float_slider(slewRateProps, "slew_rate_response_smoothing", "响应平滑系数", 0.0f, 0.01f, 0.0001f);
-		obs_property_set_long_description(slewSmoothProp, "趋近项低通平滑系数，小值=更平滑，默认0.0008");
-		obs_property_t *slewDampProp = obs_properties_add_float_slider(slewRateProps, "slew_rate_approach_damping", "趋近阻尼", 0.0f, 20.0f, 0.1f);
-		obs_property_set_long_description(slewDampProp, "误差持续缩小时的阻尼强度，抑制超调，默认5.0");
-		obs_property_t *slewIntervalProp = obs_properties_add_float_slider(slewRateProps, "slew_rate_update_interval_ms", "更新间隔(ms)", 1.0f, 50.0f, 0.5f);
-		obs_property_set_long_description(slewIntervalProp, "控制器内部更新间隔，默认5.0ms");
-		obs_property_t *slewNormProp = obs_properties_add_float_slider(slewRateProps, "slew_rate_normalization_scale", "归一化缩放", 1.0f, 30.0f, 0.5f);
-		obs_property_set_long_description(slewNormProp, "对误差进行归一化的缩放系数，默认5.0");
-		obs_properties_add_group(props, "slew_rate_controller_group", "SlewRate 控制器配置", OBS_GROUP_NORMAL, slewRateProps);
 
 		// 自适应PID控制器配置 (全局，算法切换时显示)
 		obs_properties_t *adaptivePidProps = obs_properties_create();
@@ -1489,6 +1537,46 @@ obs_properties_add_group(props, "aim_controller_group", "aim 控制器配置", O
 		obs_property_t *adaptOutLimitProp = obs_properties_add_float_slider(adaptivePidProps, "adaptive_pid_output_limit", "输出限幅", 1.0f, 200.0f, 1.0f);
 		obs_property_set_long_description(adaptOutLimitProp, "单帧输出最大值，默认10.0");
 		obs_properties_add_group(props, "adaptive_pid_controller_group", "自适应PID 控制器配置", OBS_GROUP_NORMAL, adaptivePidProps);
+
+		// === 目标选择评分权重（距离/置信度/类别优先级）===
+		// 归属页面5(追踪与高级): 与目标追踪/重识别同域, 决定"选哪个目标"
+		obs_properties_t *targetScoreProps = obs_properties_create();
+		obs_property_t *tswDistProp = obs_properties_add_float_slider(targetScoreProps, "target_score_weight_dist", "评分权重·距离", 0.0f, 3.0f, 0.05f);
+		obs_property_t *tswConfProp = obs_properties_add_float_slider(targetScoreProps, "target_score_weight_conf", "评分权重·置信度", 0.0f, 3.0f, 0.05f);
+		obs_property_t *tswClassProp = obs_properties_add_float_slider(targetScoreProps, "target_score_weight_class", "评分权重·类别优先级", 0.0f, 3.0f, 0.05f);
+		obs_property_t *tswPriorityProp = obs_properties_add_text(targetScoreProps, "target_class_priority_text", "各类别优先级(与目标类别同序, 逗号分隔)", OBS_TEXT_DEFAULT);
+		obs_property_set_long_description(tswDistProp, "目标选择打分权重。距离分=1/(1+距离*0.01)。默认 0.6/0.4/0.3,类别权重置0可退回纯距离+置信度");
+		obs_property_set_long_description(tswConfProp, "置信度在目标选择中的权重。越大越倾向选高置信度目标");
+		obs_property_set_long_description(tswClassProp, "类别优先级权重。0=不启用类别偏好,此时下面那行不生效");
+		obs_property_set_long_description(tswPriorityProp,
+			"每个类别的优先倍数, 顺序与「目标类别」逗号列表一致(如目标类别填 0,1,2, 这里填 1.0,2.0,0.5)。"
+			"留空=所有类别同等(1.0)。倍数越大越优先被选为目标。");
+		obs_properties_add_group(props, "target_score_group", "目标选择评分", OBS_GROUP_NORMAL, targetScoreProps);
+
+	// === 速度前馈 / 速度增益调度 / 人形轨迹 ===
+	// 归属页面3(PID参数): 依附自适应PID, 仅 algorithm==2 时可见
+	obs_properties_t *aimEnhanceProps = obs_properties_create();
+
+	obs_property_t *vffProp = obs_properties_add_float_slider(aimEnhanceProps, "velocity_feedforward", "速度前馈增益", 0.0f, 2.0f, 0.01f);
+	obs_property_set_long_description(vffProp, "前馈补偿: move += 增益 * 目标速度 * dt。消除匀速移动目标的跟踪滞后,0=关闭");
+
+	obs_property_t *assEnableProp = obs_properties_add_bool(aimEnhanceProps, "adaptive_speed_schedule_enabled", "启用速度增益调度");
+	obs_property_t *assLoProp = obs_properties_add_float_slider(aimEnhanceProps, "adaptive_speed_lo_speed", "低速阈值 (px/s)", 1.0f, 600.0f, 5.0f);
+	obs_property_t *assHiProp = obs_properties_add_float_slider(aimEnhanceProps, "adaptive_speed_hi_speed", "高速阈值 (px/s)", 1.0f, 1200.0f, 5.0f);
+	obs_property_t *assLoKpProp = obs_properties_add_float_slider(aimEnhanceProps, "adaptive_speed_scale_lo_kp", "低速 Kp 缩放", 0.05f, 3.0f, 0.05f);
+	obs_property_t *assLoKdProp = obs_properties_add_float_slider(aimEnhanceProps, "adaptive_speed_scale_lo_kd", "低速 Kd 缩放", 0.05f, 3.0f, 0.05f);
+	obs_property_t *assHiKpProp = obs_properties_add_float_slider(aimEnhanceProps, "adaptive_speed_scale_hi_kp", "高速 Kp 缩放", 0.05f, 3.0f, 0.05f);
+	obs_property_t *assHiKdProp = obs_properties_add_float_slider(aimEnhanceProps, "adaptive_speed_scale_hi_kd", "高速 Kd 缩放", 0.05f, 3.0f, 0.05f);
+	obs_property_set_long_description(assEnableProp, "目标移动越快自动放大 Kp/Kd, 静止或慢速时缩小以防抖。仅对自适应PID生效");
+
+	obs_property_t *trajEnableProp = obs_properties_add_bool(aimEnhanceProps, "enable_human_trajectory", "启用人形轨迹");
+	obs_property_t *trajPathProp = obs_properties_add_text(aimEnhanceProps, "trajectory_model_path", "轨迹模型文件(留空=默认)", OBS_TEXT_DEFAULT);
+	obs_property_t *trajPtsProp = obs_properties_add_int_slider(aimEnhanceProps, "trajectory_points", "轨迹点数", 10, 60, 1);
+	obs_property_set_long_description(trajEnableProp, "开环人形轨迹整形: 主轴仍由PID全速驱动,只叠加垂直方向的弯曲痕迹(权重0.3),不降低跟随速度");
+	obs_property_set_long_description(trajPathProp, "统计模型JSON文件(YoloAim训练导出)。留空或加载失败时使用默认单峰速度包络");
+	obs_property_set_long_description(trajPtsProp, "轨迹离散点数,越大越细腻(每点消费一帧)");
+
+	obs_properties_add_group(props, "aim_enhance_group", "瞄准增强 (速度前馈 / 增益调度 / 人形轨迹)", OBS_GROUP_NORMAL, aimEnhanceProps);
 
 		// ========== 页面7: 准星检测 ==========
 #ifdef _WIN32
@@ -1667,6 +1755,44 @@ obs_properties_add_group(props, "aim_controller_group", "aim 控制器配置", O
 }
 
 // 设置鼠标控制-基础页面的控件可见性
+// 高级PID(动态P增益+自适应D)专属参数 —— 只在 algorithm==0 时显示
+static void setAdvancedPIDPropertiesVisible(obs_properties_t *props, int configIndex, bool visible)
+{
+	char propName[64];
+	snprintf(propName, sizeof(propName), "p_min_%d", configIndex);
+	obs_property_set_visible(obs_properties_get(props, propName), visible);
+	snprintf(propName, sizeof(propName), "p_max_%d", configIndex);
+	obs_property_set_visible(obs_properties_get(props, propName), visible);
+	snprintf(propName, sizeof(propName), "p_slope_%d", configIndex);
+	obs_property_set_visible(obs_properties_get(props, propName), visible);
+	snprintf(propName, sizeof(propName), "p_gain_ramp_initial_scale_%d", configIndex);
+	obs_property_set_visible(obs_properties_get(props, propName), visible);
+	snprintf(propName, sizeof(propName), "p_gain_ramp_duration_%d", configIndex);
+	obs_property_set_visible(obs_properties_get(props, propName), visible);
+	snprintf(propName, sizeof(propName), "integral_limit_%d", configIndex);
+	obs_property_set_visible(obs_properties_get(props, propName), visible);
+	snprintf(propName, sizeof(propName), "integral_rate_%d", configIndex);
+	obs_property_set_visible(obs_properties_get(props, propName), visible);
+	snprintf(propName, sizeof(propName), "d_%d", configIndex);
+	obs_property_set_visible(obs_properties_get(props, propName), visible);
+	snprintf(propName, sizeof(propName), "i_%d", configIndex);
+	obs_property_set_visible(obs_properties_get(props, propName), visible);
+	snprintf(propName, sizeof(propName), "derivative_filter_alpha_%d", configIndex);
+	obs_property_set_visible(obs_properties_get(props, propName), visible);
+	snprintf(propName, sizeof(propName), "adaptive_p_gain_rate_%d", configIndex);
+	obs_property_set_visible(obs_properties_get(props, propName), visible);
+	snprintf(propName, sizeof(propName), "d_term_scale_%d", configIndex);
+	obs_property_set_visible(obs_properties_get(props, propName), visible);
+	snprintf(propName, sizeof(propName), "integral_limit_%d", configIndex);
+	obs_property_set_visible(obs_properties_get(props, propName), visible);
+	snprintf(propName, sizeof(propName), "integral_rate_%d", configIndex);
+	obs_property_set_visible(obs_properties_get(props, propName), visible);
+	snprintf(propName, sizeof(propName), "p_gain_ramp_initial_scale_%d", configIndex);
+	obs_property_set_visible(obs_properties_get(props, propName), visible);
+	snprintf(propName, sizeof(propName), "p_gain_ramp_duration_%d", configIndex);
+	obs_property_set_visible(obs_properties_get(props, propName), visible);
+}
+
 static void setMouseBasicPropertiesVisible(obs_properties_t *props, int configIndex, bool visible)
 {
 	char propName[64];
@@ -1711,39 +1837,6 @@ static void setMouseBasicPropertiesVisible(obs_properties_t *props, int configIn
 }
 
 // 设置鼠标控制-PID页面的控件可见性
-static void setMousePIDPropertiesVisible(obs_properties_t *props, int configIndex, bool visible)
-{
-	char propName[64];
-
-	snprintf(propName, sizeof(propName), "p_min_%d", configIndex);
-	obs_property_set_visible(obs_properties_get(props, propName), visible);
-	snprintf(propName, sizeof(propName), "p_max_%d", configIndex);
-	obs_property_set_visible(obs_properties_get(props, propName), visible);
-	snprintf(propName, sizeof(propName), "p_slope_%d", configIndex);
-	obs_property_set_visible(obs_properties_get(props, propName), visible);
-	snprintf(propName, sizeof(propName), "p_gain_ramp_initial_scale_%d", configIndex);
-	obs_property_set_visible(obs_properties_get(props, propName), visible);
-	snprintf(propName, sizeof(propName), "p_gain_ramp_duration_%d", configIndex);
-	obs_property_set_visible(obs_properties_get(props, propName), visible);
-	snprintf(propName, sizeof(propName), "integral_limit_%d", configIndex);
-	obs_property_set_visible(obs_properties_get(props, propName), visible);
-	snprintf(propName, sizeof(propName), "integral_rate_%d", configIndex);
-	obs_property_set_visible(obs_properties_get(props, propName), visible);
-	snprintf(propName, sizeof(propName), "d_%d", configIndex);
-	obs_property_set_visible(obs_properties_get(props, propName), visible);
-	snprintf(propName, sizeof(propName), "i_%d", configIndex);
-	obs_property_set_visible(obs_properties_get(props, propName), visible);
-	snprintf(propName, sizeof(propName), "derivative_filter_alpha_%d", configIndex);
-	obs_property_set_visible(obs_properties_get(props, propName), visible);
-	snprintf(propName, sizeof(propName), "adaptive_p_gain_rate_%d", configIndex);
-	obs_property_set_visible(obs_properties_get(props, propName), visible);
-	snprintf(propName, sizeof(propName), "d_term_scale_%d", configIndex);
-	obs_property_set_visible(obs_properties_get(props, propName), visible);
-	// 以下参数已迁移到其他页面：
-	// target_y_offset, enable_y_axis_unlock, y_axis_unlock_delay -> 页面2（基础）
-	// prediction_weight_x, prediction_weight_y -> 页面6（预测与滤波）
-	// auto_recoil, recoil_strength, recoil_speed, recoil_pid_gain_scale -> 页面4（扳机）
-}
 
 // 设置贝塞尔曲线移动页面的控件可见性
 static void setBezierMovementPropertiesVisible(obs_properties_t *props, int configIndex, bool visible)
@@ -1781,6 +1874,29 @@ static void setPredictorPropertiesVisible(obs_properties_t *props, int configInd
 	// 变分贝叶斯鲁棒滤波（与 IMM 同页）
 	snprintf(propName, sizeof(propName), "vb_filter_group_%d", configIndex);
 	obs_property_set_visible(obs_properties_get(props, propName), visible);
+	// OneEuro 误差滤波（裸控件, 没有 CHECKABLE 分组包裹, 必须逐项控制,
+	// 否则 5 个配置槽的这些滑块会同时暴露在所有槽下）
+	snprintf(propName, sizeof(propName), "use_one_euro_filter_%d", configIndex);
+	obs_property_set_visible(obs_properties_get(props, propName), visible);
+	snprintf(propName, sizeof(propName), "one_euro_min_cutoff_%d", configIndex);
+	obs_property_set_visible(obs_properties_get(props, propName), visible);
+	snprintf(propName, sizeof(propName), "one_euro_beta_%d", configIndex);
+	obs_property_set_visible(obs_properties_get(props, propName), visible);
+	snprintf(propName, sizeof(propName), "one_euro_d_cutoff_%d", configIndex);
+	obs_property_set_visible(obs_properties_get(props, propName), visible);
+	// VB 组的子控件(部分不在 vb_filter_group 内, 需显式控制)
+	snprintf(propName, sizeof(propName), "vb_process_noise_pos_%d", configIndex);
+	obs_property_set_visible(obs_properties_get(props, propName), visible);
+	snprintf(propName, sizeof(propName), "vb_process_noise_vel_%d", configIndex);
+	obs_property_set_visible(obs_properties_get(props, propName), visible);
+	snprintf(propName, sizeof(propName), "vb_measurement_noise_x_%d", configIndex);
+	obs_property_set_visible(obs_properties_get(props, propName), visible);
+	snprintf(propName, sizeof(propName), "vb_measurement_noise_y_%d", configIndex);
+	obs_property_set_visible(obs_properties_get(props, propName), visible);
+	snprintf(propName, sizeof(propName), "vb_nu0_%d", configIndex);
+	obs_property_set_visible(obs_properties_get(props, propName), visible);
+	snprintf(propName, sizeof(propName), "vb_iterations_%d", configIndex);
+	obs_property_set_visible(obs_properties_get(props, propName), visible);
 	// 延迟补偿与预测限幅（独立控件）
 	snprintf(propName, sizeof(propName), "mouse_latency_ms_%d", configIndex);
 	obs_property_set_visible(obs_properties_get(props, propName), visible);
@@ -1806,12 +1922,13 @@ static bool onConfigChanged(obs_properties_t *props, obs_property_t *property, o
 	int currentConfig = (int)obs_data_get_int(settings, "mouse_config_select");
 	int page = (int)obs_data_get_int(settings, "settings_page");
 	int algorithm = (int)obs_data_get_int(settings, "algorithm_type_global");
+	if (algorithm < 0 || algorithm > 1) algorithm = 0;  // 0=Adaptive 1=AiMod
 
 	for (int i = 0; i < 5; i++) {
 		bool isCurrentConfig = (i == currentConfig);
 		setMouseBasicPropertiesVisible(props, i, isCurrentConfig && page == 2);
-		// 高级PID参数只在algorithm == 0时显示
-		setMousePIDPropertiesVisible(props, i, isCurrentConfig && page == 3 && algorithm == 0);
+		setAdvancedPIDPropertiesVisible(props, i, isCurrentConfig && page == 3 && algorithm == 0);
+		// 高级PID(动态P增益)已随独立版精简移除 —— 恒定隐藏该组
 		setMouseTriggerPropertiesVisible(props, i, isCurrentConfig && page == 4);
 		setPredictorPropertiesVisible(props, i, isCurrentConfig && page == 6);
 		setBezierMovementPropertiesVisible(props, i, isCurrentConfig && page == 6);
@@ -1838,45 +1955,39 @@ static bool onConfigChanged(obs_properties_t *props, obs_property_t *property, o
 		obs_property_set_visible(obs_properties_get(props, propName), showLogi);
 	}
 
-	// 专业PID参数只在algorithm == 1时显示
-	obs_property_set_visible(obs_properties_get(props, "external_pid_group"), page == 3 && algorithm == 1);
-	obs_property_set_visible(obs_properties_get(props, "external_kp_x"), page == 3 && algorithm == 1);
-	obs_property_set_visible(obs_properties_get(props, "external_ki_x"), page == 3 && algorithm == 1);
-	obs_property_set_visible(obs_properties_get(props, "external_kd_x"), page == 3 && algorithm == 1);
-	obs_property_set_visible(obs_properties_get(props, "external_kp_y"), page == 3 && algorithm == 1);
-	obs_property_set_visible(obs_properties_get(props, "external_ki_y"), page == 3 && algorithm == 1);
-	obs_property_set_visible(obs_properties_get(props, "external_kd_y"), page == 3 && algorithm == 1);
-	obs_property_set_visible(obs_properties_get(props, "external_predict_x"), page == 3 && algorithm == 1);
-	obs_property_set_visible(obs_properties_get(props, "external_predict_y"), page == 3 && algorithm == 1);
-	obs_property_set_visible(obs_properties_get(props, "external_rate_x"), page == 3 && algorithm == 1);
-	obs_property_set_visible(obs_properties_get(props, "external_rate_y"), page == 3 && algorithm == 1);
-	obs_property_set_visible(obs_properties_get(props, "external_ki_mode"), page == 3 && algorithm == 1);
-	obs_property_set_visible(obs_properties_get(props, "external_kp_limit"), page == 3 && algorithm == 1);
-	obs_property_set_visible(obs_properties_get(props, "external_ki_limit"), page == 3 && algorithm == 1);
-	obs_property_set_visible(obs_properties_get(props, "external_kd_limit"), page == 3 && algorithm == 1);
-	obs_property_set_visible(obs_properties_get(props, "external_output_limit"), page == 3 && algorithm == 1);
-	obs_property_set_visible(obs_properties_get(props, "external_ki_rate"), page == 3 && algorithm == 1);
-	obs_property_set_visible(obs_properties_get(props, "external_ki_deadband"), page == 3 && algorithm == 1);
+	// external_* 参数组同时服务 专业PID(1) 与 AiModPID(3) —— 两者复用同一批参数。
+	// 独立版只保留 AdaptivePID + AiModPID 两个控制器, AiModPID 的参数就是这批 external_*。
+	const bool usesAiModParams = (algorithm == 1);  // AiModPID 复用 external_* 参数组
+	obs_property_set_visible(obs_properties_get(props, "external_pid_group"), page == 3 && usesAiModParams);
+	obs_property_set_visible(obs_properties_get(props, "external_kp_x"), page == 3 && usesAiModParams);
+	obs_property_set_visible(obs_properties_get(props, "external_ki_x"), page == 3 && usesAiModParams);
+	obs_property_set_visible(obs_properties_get(props, "external_kd_x"), page == 3 && usesAiModParams);
+	obs_property_set_visible(obs_properties_get(props, "external_kp_y"), page == 3 && usesAiModParams);
+	obs_property_set_visible(obs_properties_get(props, "external_ki_y"), page == 3 && usesAiModParams);
+	obs_property_set_visible(obs_properties_get(props, "external_kd_y"), page == 3 && usesAiModParams);
+	obs_property_set_visible(obs_properties_get(props, "external_predict_x"), page == 3 && usesAiModParams);
+	obs_property_set_visible(obs_properties_get(props, "external_predict_y"), page == 3 && usesAiModParams);
+	obs_property_set_visible(obs_properties_get(props, "external_rate_x"), page == 3 && usesAiModParams);
+	obs_property_set_visible(obs_properties_get(props, "external_rate_y"), page == 3 && usesAiModParams);
+	obs_property_set_visible(obs_properties_get(props, "external_ki_mode"), page == 3 && usesAiModParams);
+	obs_property_set_visible(obs_properties_get(props, "external_kp_limit"), page == 3 && usesAiModParams);
+	obs_property_set_visible(obs_properties_get(props, "external_ki_limit"), page == 3 && usesAiModParams);
+	obs_property_set_visible(obs_properties_get(props, "external_kd_limit"), page == 3 && usesAiModParams);
+	obs_property_set_visible(obs_properties_get(props, "external_output_limit"), page == 3 && usesAiModParams);
+	obs_property_set_visible(obs_properties_get(props, "external_ki_rate"), page == 3 && usesAiModParams);
+	obs_property_set_visible(obs_properties_get(props, "external_ki_deadband"), page == 3 && usesAiModParams);
 
-	// aim 控制器参数只在 algorithm == 2 时显示
-	{
-		bool aimVis = (page == 3 && algorithm == 2);
-		bool aimNoiseVis = aimVis && obs_data_get_bool(settings, "aim_noise_enabled");
-		obs_property_set_visible(obs_properties_get(props, "aim_controller_group"), aimVis);
-		obs_property_set_visible(obs_properties_get(props, "aim_noise_amplitude"), aimNoiseVis);
-	}
+	// 自适应PID(AdaptivePID) 已不在保留列表 —— 该组恒隐藏
+	obs_property_set_visible(obs_properties_get(props, "adaptive_pid_controller_group"), false);
+	// 瞄准增强(速度前馈/增益调度/人形轨迹) —— 挂在页面3, 跟随高级PID
+	obs_property_set_visible(obs_properties_get(props, "aim_enhance_group"), page == 3 && algorithm == 0);
 
-	// SlewRate控制器参数只在 algorithm == 3 时显示
-	{
-		bool slewVis = (page == 3 && algorithm == 3);
-		obs_property_set_visible(obs_properties_get(props, "slew_rate_controller_group"), slewVis);
-	}
+	// 目标选择评分: 页面5(追踪与高级)—— 与目标追踪/重识别同域, 决定"选哪个目标"
+	obs_property_set_visible(obs_properties_get(props, "target_score_group"), page == 5);
 
-	// 自适应PID控制器参数只在 algorithm == 4 时显示
-	{
-		bool adaptiveVis = (page == 3 && algorithm == 4);
-		obs_property_set_visible(obs_properties_get(props, "adaptive_pid_controller_group"), adaptiveVis);
-	}
+	// UDP 直收: 页面0(模型与检测) —— 它决定"画面从哪进来"(绕过渲染管线),
+	// 与模型路径/目标类别同属数据源配置。放在页面1(视觉与区域)会误导用户。
+	obs_property_set_visible(obs_properties_get(props, "udp_receiver_group"), page == 0);
 
 		obs_property_set_visible(obs_properties_get(props, "mouse_config_select"), page == 2 || page == 3 || page == 4 || page == 6 || page == 7);
 	obs_property_set_visible(obs_properties_get(props, "test_makcu_connection"), page == 2);
@@ -1972,11 +2083,12 @@ static bool onPageChanged(obs_properties_t *props, obs_property_t *property, obs
 	// 根据当前页面和配置设置鼠标控制参数可见性
 	int currentConfig = (int)obs_data_get_int(settings, "mouse_config_select");
 	int algorithm = (int)obs_data_get_int(settings, "algorithm_type_global");
+	if (algorithm < 0 || algorithm > 1) algorithm = 0;  // 0=Adaptive 1=AiMod
 	for (int i = 0; i < 5; i++) {
 		bool isCurrentConfig = (i == currentConfig);
 		setMouseBasicPropertiesVisible(props, i, isCurrentConfig && page == 2);
-		// 高级PID参数只在algorithm == 0时显示
-		setMousePIDPropertiesVisible(props, i, isCurrentConfig && page == 3 && algorithm == 0);
+		setAdvancedPIDPropertiesVisible(props, i, isCurrentConfig && page == 3 && algorithm == 0);
+		// 高级PID(动态P增益)已随独立版精简移除 —— 恒定隐藏该组
 		setMouseTriggerPropertiesVisible(props, i, isCurrentConfig && page == 4);
 		setPredictorPropertiesVisible(props, i, isCurrentConfig && page == 6);
 		setBezierMovementPropertiesVisible(props, i, isCurrentConfig && page == 6);
@@ -2002,45 +2114,39 @@ static bool onPageChanged(obs_properties_t *props, obs_property_t *property, obs
 		obs_property_set_visible(obs_properties_get(props, propName), showLogi);
 	}
 
-	// 专业PID参数只在algorithm == 1时显示
-	obs_property_set_visible(obs_properties_get(props, "external_pid_group"), page == 3 && algorithm == 1);
-	obs_property_set_visible(obs_properties_get(props, "external_kp_x"), page == 3 && algorithm == 1);
-	obs_property_set_visible(obs_properties_get(props, "external_ki_x"), page == 3 && algorithm == 1);
-	obs_property_set_visible(obs_properties_get(props, "external_kd_x"), page == 3 && algorithm == 1);
-	obs_property_set_visible(obs_properties_get(props, "external_kp_y"), page == 3 && algorithm == 1);
-	obs_property_set_visible(obs_properties_get(props, "external_ki_y"), page == 3 && algorithm == 1);
-	obs_property_set_visible(obs_properties_get(props, "external_kd_y"), page == 3 && algorithm == 1);
-	obs_property_set_visible(obs_properties_get(props, "external_predict_x"), page == 3 && algorithm == 1);
-	obs_property_set_visible(obs_properties_get(props, "external_predict_y"), page == 3 && algorithm == 1);
-	obs_property_set_visible(obs_properties_get(props, "external_rate_x"), page == 3 && algorithm == 1);
-	obs_property_set_visible(obs_properties_get(props, "external_rate_y"), page == 3 && algorithm == 1);
-	obs_property_set_visible(obs_properties_get(props, "external_ki_mode"), page == 3 && algorithm == 1);
-	obs_property_set_visible(obs_properties_get(props, "external_kp_limit"), page == 3 && algorithm == 1);
-	obs_property_set_visible(obs_properties_get(props, "external_ki_limit"), page == 3 && algorithm == 1);
-	obs_property_set_visible(obs_properties_get(props, "external_kd_limit"), page == 3 && algorithm == 1);
-	obs_property_set_visible(obs_properties_get(props, "external_output_limit"), page == 3 && algorithm == 1);
-	obs_property_set_visible(obs_properties_get(props, "external_ki_rate"), page == 3 && algorithm == 1);
-	obs_property_set_visible(obs_properties_get(props, "external_ki_deadband"), page == 3 && algorithm == 1);
+	// external_* 参数组同时服务 专业PID(1) 与 AiModPID(3) —— 两者复用同一批参数。
+	// 独立版只保留 AdaptivePID + AiModPID 两个控制器, AiModPID 的参数就是这批 external_*。
+	const bool usesAiModParams = (algorithm == 1);  // AiModPID 复用 external_* 参数组
+	obs_property_set_visible(obs_properties_get(props, "external_pid_group"), page == 3 && usesAiModParams);
+	obs_property_set_visible(obs_properties_get(props, "external_kp_x"), page == 3 && usesAiModParams);
+	obs_property_set_visible(obs_properties_get(props, "external_ki_x"), page == 3 && usesAiModParams);
+	obs_property_set_visible(obs_properties_get(props, "external_kd_x"), page == 3 && usesAiModParams);
+	obs_property_set_visible(obs_properties_get(props, "external_kp_y"), page == 3 && usesAiModParams);
+	obs_property_set_visible(obs_properties_get(props, "external_ki_y"), page == 3 && usesAiModParams);
+	obs_property_set_visible(obs_properties_get(props, "external_kd_y"), page == 3 && usesAiModParams);
+	obs_property_set_visible(obs_properties_get(props, "external_predict_x"), page == 3 && usesAiModParams);
+	obs_property_set_visible(obs_properties_get(props, "external_predict_y"), page == 3 && usesAiModParams);
+	obs_property_set_visible(obs_properties_get(props, "external_rate_x"), page == 3 && usesAiModParams);
+	obs_property_set_visible(obs_properties_get(props, "external_rate_y"), page == 3 && usesAiModParams);
+	obs_property_set_visible(obs_properties_get(props, "external_ki_mode"), page == 3 && usesAiModParams);
+	obs_property_set_visible(obs_properties_get(props, "external_kp_limit"), page == 3 && usesAiModParams);
+	obs_property_set_visible(obs_properties_get(props, "external_ki_limit"), page == 3 && usesAiModParams);
+	obs_property_set_visible(obs_properties_get(props, "external_kd_limit"), page == 3 && usesAiModParams);
+	obs_property_set_visible(obs_properties_get(props, "external_output_limit"), page == 3 && usesAiModParams);
+	obs_property_set_visible(obs_properties_get(props, "external_ki_rate"), page == 3 && usesAiModParams);
+	obs_property_set_visible(obs_properties_get(props, "external_ki_deadband"), page == 3 && usesAiModParams);
 
-	// aim 控制器参数只在 algorithm == 2 时显示
-	{
-		bool aimVis = (page == 3 && algorithm == 2);
-		bool aimNoiseVis = aimVis && obs_data_get_bool(settings, "aim_noise_enabled");
-		obs_property_set_visible(obs_properties_get(props, "aim_controller_group"), aimVis);
-		obs_property_set_visible(obs_properties_get(props, "aim_noise_amplitude"), aimNoiseVis);
-	}
+	// 自适应PID(AdaptivePID) 已不在保留列表 —— 该组恒隐藏
+	obs_property_set_visible(obs_properties_get(props, "adaptive_pid_controller_group"), false);
+	// 瞄准增强(速度前馈/增益调度/人形轨迹) —— 挂在页面3, 跟随高级PID
+	obs_property_set_visible(obs_properties_get(props, "aim_enhance_group"), page == 3 && algorithm == 0);
 
-	// SlewRate控制器参数只在 algorithm == 3 时显示
-	{
-		bool slewVis = (page == 3 && algorithm == 3);
-		obs_property_set_visible(obs_properties_get(props, "slew_rate_controller_group"), slewVis);
-	}
+	// 目标选择评分: 页面5(追踪与高级)—— 与目标追踪/重识别同域, 决定"选哪个目标"
+	obs_property_set_visible(obs_properties_get(props, "target_score_group"), page == 5);
 
-	// 自适应PID控制器参数只在 algorithm == 4 时显示
-	{
-		bool adaptiveVis = (page == 3 && algorithm == 4);
-		obs_property_set_visible(obs_properties_get(props, "adaptive_pid_controller_group"), adaptiveVis);
-	}
+	// UDP 直收: 页面0(模型与检测) —— 它决定"画面从哪进来"(绕过渲染管线),
+	// 与模型路径/目标类别同属数据源配置。放在页面1(视觉与区域)会误导用户。
+	obs_property_set_visible(obs_properties_get(props, "udp_receiver_group"), page == 0);
 
 	// 测试连接按钮只在基础页面显示
 	obs_property_set_visible(obs_properties_get(props, "test_makcu_connection"), page == 2);
@@ -2152,6 +2258,8 @@ void yolo_detector_filter_defaults(obs_data_t *settings)
 	// UDP 直收通道
 	obs_data_set_default_bool(settings, "udp_enabled", false);
 	obs_data_set_default_int(settings, "udp_port", 12345);
+	obs_data_set_default_bool(settings, "ndi_enabled", false);
+	obs_data_set_default_string(settings, "ndi_source_name", "");
 	obs_data_set_default_int(settings, "model_version", static_cast<int>(IYoloModel::Version::YOLOv8));
 	obs_data_set_default_string(settings, "use_gpu", USEGPU_DML);
 #ifdef _WIN32
@@ -2262,14 +2370,11 @@ void yolo_detector_filter_defaults(obs_data_t *settings)
 		snprintf(propName, sizeof(propName), "logi_driver_type_%d", i);
 		obs_data_set_default_int(settings, propName, 0);
 
-		snprintf(propName, sizeof(propName), "makcu_port_%d", i);
-		obs_data_set_default_string(settings, propName, "COM5");
-
-		snprintf(propName, sizeof(propName), "makcu_baud_rate_%d", i);
-		obs_data_set_default_int(settings, propName, 4000000);
-
+		// 高级PID(AdvancedPID)专属参数默认值。
+		// 曾经连同 UI 一起被删除, 导致 UI 滑块还在但读取与默认值双缺 ——
+		// 表现是"怎么调 PID 都是同一个速度"(实际一直用 MouseControlConfig 构造值)。
 		snprintf(propName, sizeof(propName), "p_min_%d", i);
-		obs_data_set_default_double(settings, propName, 0.153);
+		obs_data_set_default_double(settings, propName, 0.15);
 		snprintf(propName, sizeof(propName), "p_max_%d", i);
 		obs_data_set_default_double(settings, propName, 0.6);
 		snprintf(propName, sizeof(propName), "p_slope_%d", i);
@@ -2284,6 +2389,20 @@ void yolo_detector_filter_defaults(obs_data_t *settings)
 		obs_data_set_default_double(settings, propName, 0.03);
 		snprintf(propName, sizeof(propName), "d_term_scale_%d", i);
 		obs_data_set_default_double(settings, propName, 0.3);
+		snprintf(propName, sizeof(propName), "integral_limit_%d", i);
+		obs_data_set_default_double(settings, propName, 100.0);
+		snprintf(propName, sizeof(propName), "integral_rate_%d", i);
+		obs_data_set_default_double(settings, propName, 1.0);
+		snprintf(propName, sizeof(propName), "p_gain_ramp_initial_scale_%d", i);
+		obs_data_set_default_double(settings, propName, 0.6);
+		snprintf(propName, sizeof(propName), "p_gain_ramp_duration_%d", i);
+		obs_data_set_default_double(settings, propName, 0.5);
+
+		snprintf(propName, sizeof(propName), "makcu_port_%d", i);
+		obs_data_set_default_string(settings, propName, "COM5");
+
+		snprintf(propName, sizeof(propName), "makcu_baud_rate_%d", i);
+		obs_data_set_default_int(settings, propName, 4000000);
 
 		snprintf(propName, sizeof(propName), "target_y_offset_%d", i);
 		obs_data_set_default_double(settings, propName, 0.0);
@@ -2334,14 +2453,6 @@ void yolo_detector_filter_defaults(obs_data_t *settings)
 		obs_data_set_default_int(settings, propName, 0);
 
 		// 积分参数默认值
-		snprintf(propName, sizeof(propName), "integral_limit_%d", i);
-		obs_data_set_default_double(settings, propName, 100.0);
-		snprintf(propName, sizeof(propName), "integral_rate_%d", i);
-		obs_data_set_default_double(settings, propName, 1.0);
-		snprintf(propName, sizeof(propName), "p_gain_ramp_initial_scale_%d", i);
-		obs_data_set_default_double(settings, propName, 0.6);
-		snprintf(propName, sizeof(propName), "p_gain_ramp_duration_%d", i);
-		obs_data_set_default_double(settings, propName, 0.5);
 		snprintf(propName, sizeof(propName), "prediction_weight_x_%d", i);
 		obs_data_set_default_double(settings, propName, 0.3);
 		snprintf(propName, sizeof(propName), "prediction_weight_y_%d", i);
@@ -2466,11 +2577,8 @@ void yolo_detector_filter_defaults(obs_data_t *settings)
     obs_data_set_default_double(settings, "std_kd_global", 0.005);
     obs_data_set_default_double(settings, "std_output_limit_global", 50.0);
     obs_data_set_default_double(settings, "std_dead_zone_global", 0.3);
-    obs_data_set_default_double(settings, "std_integral_limit_global", 100.0);
     obs_data_set_default_double(settings, "std_integral_deadzone_global", 1.0);
     obs_data_set_default_double(settings, "std_integral_threshold_global", 50.0);
-    obs_data_set_default_double(settings, "std_integral_rate_global", 0.015);
-    obs_data_set_default_double(settings, "std_derivative_filter_alpha_global", 0.2);
     
     // ChrisPID参数默认值
     obs_data_set_default_double(settings, "chris_kp", 0.45);
@@ -2529,43 +2637,42 @@ void yolo_detector_filter_defaults(obs_data_t *settings)
     obs_data_set_default_double(settings, "incremental_side_comp_cap", 5.0);
     
     // 专业PID默认值
-    obs_data_set_default_double(settings, "external_kp_x", 1.5);
+    obs_data_set_default_double(settings, "external_kp_x", 25.0);
     obs_data_set_default_double(settings, "external_ki_x", 0.0);
-    obs_data_set_default_double(settings, "external_kd_x", 1.5);
-    obs_data_set_default_double(settings, "external_kp_y", 1.5);
+    obs_data_set_default_double(settings, "external_kd_x", 25.0);
+    obs_data_set_default_double(settings, "external_kp_y", 30.0);
     obs_data_set_default_double(settings, "external_ki_y", 0.0);
-    obs_data_set_default_double(settings, "external_kd_y", 1.5);
-    obs_data_set_default_double(settings, "external_predict_x", 1.0);
-    obs_data_set_default_double(settings, "external_predict_y", 1.0);
-    obs_data_set_default_double(settings, "external_rate_x", 0.3);
-    obs_data_set_default_double(settings, "external_rate_y", 0.3);
+    obs_data_set_default_double(settings, "external_kd_y", 30.0);
+    obs_data_set_default_double(settings, "external_predict_x", 2.0);
+    obs_data_set_default_double(settings, "external_predict_y", 0.0);
+    obs_data_set_default_double(settings, "external_rate_x", 0.15);
+    obs_data_set_default_double(settings, "external_rate_y", 0.1);
     obs_data_set_default_int(settings, "external_ki_mode", 1);
     obs_data_set_default_double(settings, "external_kp_limit", 9900.0);
     obs_data_set_default_double(settings, "external_ki_limit", 9900.0);
     obs_data_set_default_double(settings, "external_kd_limit", 9900.0);
     obs_data_set_default_double(settings, "external_output_limit", 0.0);
-    obs_data_set_default_double(settings, "external_ki_rate", 0.05);
+    obs_data_set_default_double(settings, "external_ki_rate", 0.005);
     obs_data_set_default_double(settings, "external_ki_deadband", 0.5);
-    // aim 控制器参数默认值
-    obs_data_set_default_double(settings, "aim_kp", 0.6);
-    obs_data_set_default_double(settings, "aim_ki", 0.01);
-    obs_data_set_default_double(settings, "aim_kd", 0.007);
-    obs_data_set_default_bool(settings, "aim_noise_enabled", false);
-    obs_data_set_default_double(settings, "aim_noise_amplitude", 2.0);
-    obs_data_set_default_double(settings, "aim_prediction_weight_x", 0.3);
-    obs_data_set_default_double(settings, "aim_prediction_weight_y", 0.1);
-    obs_data_set_default_double(settings, "aim_ramp_time", 0.3);
-    obs_data_set_default_double(settings, "aim_init_scale", 0.6);
-    obs_data_set_default_double(settings, "aim_output_max", 128.0);
     // IMM 默认值已在 5 配置循环 imm_*_%d 中设置
-    // SlewRate控制器默认值（全局）
-    obs_data_set_default_double(settings, "slew_rate_output_gain", 0.25);
-    obs_data_set_default_double(settings, "slew_rate_response_smoothing", 0.0008);
-    obs_data_set_default_double(settings, "slew_rate_approach_damping", 5.0);
-    obs_data_set_default_double(settings, "slew_rate_update_interval_ms", 5.0);
-    obs_data_set_default_double(settings, "slew_rate_normalization_scale", 5.0);
     // 自适应PID控制器默认值（全局）
     obs_data_set_default_double(settings, "adaptive_pid_kp", 1.0);
+    // 目标评分权重/速度前馈/速度增益调度/人形轨迹默认值
+    obs_data_set_default_double(settings, "target_score_weight_dist", 0.6);
+    obs_data_set_default_double(settings, "target_score_weight_conf", 0.4);
+    obs_data_set_default_double(settings, "target_score_weight_class", 0.3);
+    obs_data_set_default_string(settings, "target_class_priority_text", "");
+    obs_data_set_default_double(settings, "velocity_feedforward", 0.0);
+    obs_data_set_default_bool(settings, "adaptive_speed_schedule_enabled", false);
+    obs_data_set_default_double(settings, "adaptive_speed_lo_speed", 60.0);
+    obs_data_set_default_double(settings, "adaptive_speed_hi_speed", 180.0);
+    obs_data_set_default_double(settings, "adaptive_speed_scale_lo_kp", 0.7);
+    obs_data_set_default_double(settings, "adaptive_speed_scale_lo_kd", 0.7);
+    obs_data_set_default_double(settings, "adaptive_speed_scale_hi_kp", 1.6);
+    obs_data_set_default_double(settings, "adaptive_speed_scale_hi_kd", 1.4);
+    obs_data_set_default_bool(settings, "enable_human_trajectory", false);
+    obs_data_set_default_string(settings, "trajectory_model_path", "");
+    obs_data_set_default_int(settings, "trajectory_points", 25);
     obs_data_set_default_double(settings, "adaptive_pid_ki", 0.1);
     obs_data_set_default_double(settings, "adaptive_pid_kd", 0.05);
     obs_data_set_default_double(settings, "adaptive_pid_dead_zone", 0.3);
@@ -2728,9 +2835,27 @@ void yolo_detector_filter_update(void *data, obs_data_t *settings)
 				if (!selectedClasses.empty()) {
 					tf->yoloModel->setTargetClasses(selectedClasses);
 					tf->targetClasses = selectedClasses;
+					// 解析各类别优先级(与 targetClasses 同序)。格式: "1.0,2.0,0.5"
+					// 数量不足时剩余类别用 1.0(同等); 留空则全为 1.0。
+					tf->targetClassPriority.assign(selectedClasses.size(), 1.0f);
+					std::string prioText = obs_data_get_string(settings, "target_class_priority_text");
+					if (!prioText.empty()) {
+						std::stringstream ps(prioText);
+						std::string pitem;
+						size_t idx = 0;
+						while (std::getline(ps, pitem, ',') && idx < tf->targetClassPriority.size()) {
+							try {
+								tf->targetClassPriority[idx] = std::max(0.0f, std::stof(pitem));
+							} catch (...) {
+								// 无效数字保持 1.0
+							}
+							++idx;
+						}
+					}
 				} else {
 					tf->yoloModel->setTargetClass(tf->targetClassId);
 					tf->targetClasses.clear();
+					tf->targetClassPriority.clear();
 				}
 			} else {
 				// 使用单个目标类别
@@ -2878,6 +3003,7 @@ void yolo_detector_filter_update(void *data, obs_data_t *settings)
 		snprintf(propName, sizeof(propName), "hotkey_%d", i);
 		tf->mouseConfigs[i].hotkey = (int)obs_data_get_int(settings, propName);
 
+
 		snprintf(propName, sizeof(propName), "controller_type_%d", i);
 		tf->mouseConfigs[i].controllerType = (int)obs_data_get_int(settings, propName);
 
@@ -2890,6 +3016,10 @@ void yolo_detector_filter_update(void *data, obs_data_t *settings)
 		snprintf(propName, sizeof(propName), "makcu_baud_rate_%d", i);
 		tf->mouseConfigs[i].makcuBaudRate = (int)obs_data_get_int(settings, propName);
 
+		// 高级PID(AdvancedPID)专属参数。UI 滑块存在但读取曾整段缺失,
+		// 导致怎么调都没反应 —— 一直用构造函数里的默认值。
+		// 注意增益量级: AiModPID 的 Kp 默认 25, 这里的 P 默认 0.6, 差 40 倍。
+		// 两个算法的滑块范围虽都已放宽到 0~10, 但切算法后仍需重新适配手感。
 		snprintf(propName, sizeof(propName), "p_min_%d", i);
 		tf->mouseConfigs[i].pMin = (float)obs_data_get_double(settings, propName);
 		snprintf(propName, sizeof(propName), "p_max_%d", i);
@@ -2906,6 +3036,14 @@ void yolo_detector_filter_update(void *data, obs_data_t *settings)
 		tf->mouseConfigs[i].adaptivePGainRate = (float)obs_data_get_double(settings, propName);
 		snprintf(propName, sizeof(propName), "d_term_scale_%d", i);
 		tf->mouseConfigs[i].dTermScale = (float)obs_data_get_double(settings, propName);
+		snprintf(propName, sizeof(propName), "integral_limit_%d", i);
+		tf->mouseConfigs[i].integralLimit = (float)obs_data_get_double(settings, propName);
+		snprintf(propName, sizeof(propName), "integral_rate_%d", i);
+		tf->mouseConfigs[i].integralRate = (float)obs_data_get_double(settings, propName);
+		snprintf(propName, sizeof(propName), "p_gain_ramp_initial_scale_%d", i);
+		tf->mouseConfigs[i].pGainRampInitialScale = (float)obs_data_get_double(settings, propName);
+		snprintf(propName, sizeof(propName), "p_gain_ramp_duration_%d", i);
+		tf->mouseConfigs[i].pGainRampDuration = (float)obs_data_get_double(settings, propName);
 
 		snprintf(propName, sizeof(propName), "target_y_offset_%d", i);
 		tf->mouseConfigs[i].targetYOffset = (float)obs_data_get_double(settings, propName);
@@ -2956,14 +3094,6 @@ void yolo_detector_filter_update(void *data, obs_data_t *settings)
 		tf->mouseConfigs[i].triggerMoveCompensation = (int)obs_data_get_int(settings, propName);
 
 		// 积分参数更新
-		snprintf(propName, sizeof(propName), "integral_limit_%d", i);
-		tf->mouseConfigs[i].integralLimit = (float)obs_data_get_double(settings, propName);
-		snprintf(propName, sizeof(propName), "integral_rate_%d", i);
-		tf->mouseConfigs[i].integralRate = (float)obs_data_get_double(settings, propName);
-		snprintf(propName, sizeof(propName), "p_gain_ramp_initial_scale_%d", i);
-		tf->mouseConfigs[i].pGainRampInitialScale = (float)obs_data_get_double(settings, propName);
-		snprintf(propName, sizeof(propName), "p_gain_ramp_duration_%d", i);
-		tf->mouseConfigs[i].pGainRampDuration = (float)obs_data_get_double(settings, propName);
 		snprintf(propName, sizeof(propName), "prediction_weight_x_%d", i);
 		tf->mouseConfigs[i].predictionWeightX = (float)obs_data_get_double(settings, propName);
 		snprintf(propName, sizeof(propName), "prediction_weight_y_%d", i);
@@ -2972,6 +3102,43 @@ void yolo_detector_filter_update(void *data, obs_data_t *settings)
 		// 读取持续自瞄和后坐力控制配置
 		snprintf(propName, sizeof(propName), "continuous_aim_%d", i);
 		tf->mouseConfigs[i].continuousAimEnabled = obs_data_get_bool(settings, propName);
+		tf->mouseConfigs[i].enableNeuralPath = obs_data_get_bool(settings, "enable_neural_path");
+		tf->mouseConfigs[i].neuralMouseStepSize = obs_data_get_double(settings, "neural_mouse_step_size");
+		tf->mouseConfigs[i].enableNeuralPathDebug = obs_data_get_bool(settings, "enable_neural_path_debug");
+		// ↓ 以下每一项都必须先 snprintf 更新 propName。
+		//   历史 bug: 这一段曾连续 15 行沿用上面的 "continuous_aim_%d" 键名,
+		//   导致 enabled / autoTrigger / makcuPort 等全部被 continuous_aim 的值覆盖
+		//   —— 表现为"勾了启用此配置却仍不生效"、"没开自动扳机却持续开火"。
+		snprintf(propName, sizeof(propName), "enable_config_%d", i);
+		tf->mouseConfigs[i].enabled = obs_data_get_bool(settings, propName);
+		snprintf(propName, sizeof(propName), "makcu_port_%d", i);
+		tf->mouseConfigs[i].makcuPort = obs_data_get_string(settings, propName);
+		snprintf(propName, sizeof(propName), "enable_y_axis_unlock_%d", i);
+		tf->mouseConfigs[i].enableYAxisUnlock = obs_data_get_bool(settings, propName);
+		snprintf(propName, sizeof(propName), "auto_trigger_group_%d", i);
+		tf->mouseConfigs[i].enableAutoTrigger = obs_data_get_bool(settings, propName);
+		snprintf(propName, sizeof(propName), "enable_trigger_delay_random_%d", i);
+		tf->mouseConfigs[i].enableTriggerDelayRandom = obs_data_get_bool(settings, propName);
+		snprintf(propName, sizeof(propName), "enable_trigger_duration_random_%d", i);
+		tf->mouseConfigs[i].enableTriggerDurationRandom = obs_data_get_bool(settings, propName);
+		snprintf(propName, sizeof(propName), "recoil_group_%d", i);
+		tf->mouseConfigs[i].autoRecoilControlEnabled = obs_data_get_bool(settings, propName);
+		snprintf(propName, sizeof(propName), "derivative_predictor_group_%d", i);
+		tf->mouseConfigs[i].useDerivativePredictor = obs_data_get_bool(settings, propName);
+		snprintf(propName, sizeof(propName), "smith_predictor_group_%d", i);
+		tf->mouseConfigs[i].smithPredictorEnabled = obs_data_get_bool(settings, propName);
+		snprintf(propName, sizeof(propName), "smith_auto_tau_%d", i);
+		tf->mouseConfigs[i].smithAutoTau = obs_data_get_bool(settings, propName);
+		snprintf(propName, sizeof(propName), "imm_enabled_%d", i);
+		tf->mouseConfigs[i].immFilterEnabled = obs_data_get_bool(settings, propName);
+		snprintf(propName, sizeof(propName), "vb_filter_group_%d", i);
+		tf->mouseConfigs[i].useVbFilter = obs_data_get_bool(settings, propName);
+		snprintf(propName, sizeof(propName), "use_one_euro_filter_%d", i);
+		tf->mouseConfigs[i].useOneEuroFilter = obs_data_get_bool(settings, propName);
+		snprintf(propName, sizeof(propName), "bezier_movement_group_%d", i);
+		tf->mouseConfigs[i].enableBezierMovement = obs_data_get_bool(settings, propName);
+		snprintf(propName, sizeof(propName), "ghost_tracker_group_%d", i);
+		tf->mouseConfigs[i].enableGhostTracker = obs_data_get_bool(settings, propName);
 		snprintf(propName, sizeof(propName), "recoil_group_%d", i);
 		tf->mouseConfigs[i].autoRecoilControlEnabled = obs_data_get_bool(settings, propName);
 		snprintf(propName, sizeof(propName), "recoil_strength_%d", i);
@@ -3070,8 +3237,20 @@ tf->mouseConfigs[i].smithAutoTau = obs_data_get_bool(settings, propName);
 	tf->targetSwitchDelayMs = (int)obs_data_get_int(settings, "target_switch_delay");
 	tf->targetSwitchTolerance = (float)obs_data_get_double(settings, "target_switch_tolerance");
 
-	// 读取全局算法类型参数
-	tf->algorithmTypeGlobal = (int)obs_data_get_int(settings, "algorithm_type_global");
+	// 读取全局算法类型参数（旧配置 2/3/4 = 已删除算法，收敛到自适应PID）
+	int algoGlobal = (int)obs_data_get_int(settings, "algorithm_type_global");
+	// 旧值迁移: 精简前是 0=Advanced 1=External 2=Adaptive 3=AiMod, 现在只有 0=Advanced 1=AiMod。
+	//
+	// ⚠ 关键: 新枚举里 1 已经是 AiModPID, 不能把旧值 1(External) 也映射到 1,
+	//   更不能让它 fallthrough 到默认分支 —— 那会把用户选的 AiMod 劫持成 AdvancedPID,
+	//   表现为"切到 AiMod 后行为仍是高级PID, 调 AiMod 参数完全无效"。
+	// 正确做法: 旧 3(AiMod) → 新 1; 其余(含旧 0/1/2) → 新 0。
+	switch (algoGlobal) {
+		case 3:  algoGlobal = 1; break;   // 旧 AiMod → 新 AiMod
+		case 1:  algoGlobal = 1; break;   // 已是新枚举的 AiMod, 原样保留
+		default: algoGlobal = 0; break;   // 旧 0/2(Advanced/Adaptive) 与越界 → Advanced
+	}
+	tf->algorithmTypeGlobal = algoGlobal;
 
 	// 专业PID参数
 	tf->externalKpX = (float)obs_data_get_double(settings, "external_kp_x");
@@ -3092,24 +3271,31 @@ tf->mouseConfigs[i].smithAutoTau = obs_data_get_bool(settings, propName);
 	tf->externalKiRate = (float)obs_data_get_double(settings, "external_ki_rate");
 	tf->externalKiDeadband = (float)obs_data_get_double(settings, "external_ki_deadband");
 
-	// aim 控制器参数读取
-	tf->aimKp = (float)obs_data_get_double(settings, "aim_kp");
-	tf->aimKi = (float)obs_data_get_double(settings, "aim_ki");
-	tf->aimKd = (float)obs_data_get_double(settings, "aim_kd");
-	tf->aimNoiseEnabled = obs_data_get_bool(settings, "aim_noise_enabled");
-	tf->aimNoiseAmplitude = (float)obs_data_get_double(settings, "aim_noise_amplitude");
-	tf->aimPredictionWeightX = (float)obs_data_get_double(settings, "aim_prediction_weight_x");
-	tf->aimPredictionWeightY = (float)obs_data_get_double(settings, "aim_prediction_weight_y");
-	tf->aimRampTime = (float)obs_data_get_double(settings, "aim_ramp_time");
-	tf->aimInitScale = (float)obs_data_get_double(settings, "aim_init_scale");
-tf->aimOutputMax = (float)obs_data_get_double(settings, "aim_output_max");
-		// SlewRate控制器参数（全局）
-		tf->slewRateEnabled = true;  // 选此算法即启用，无需独立开关
-		tf->slewRateOutputGain = (float)obs_data_get_double(settings, "slew_rate_output_gain");
-		tf->slewRateResponseSmoothing = (float)obs_data_get_double(settings, "slew_rate_response_smoothing");
-		tf->slewRateApproachDamping = (float)obs_data_get_double(settings, "slew_rate_approach_damping");
-		tf->slewRateUpdateIntervalMs = (float)obs_data_get_double(settings, "slew_rate_update_interval_ms");
-		tf->slewRateNormalizationScale = (float)obs_data_get_double(settings, "slew_rate_normalization_scale");
+	// ---- 限幅参数自愈 ----
+	// AiMod 的 P/I/D 三项都经 atan2 压缩: out = atan2(v, 10000) * (10000 - limit)。
+	// limit == 0 时整个 `if (limit != 0.0)` 分支被跳过 → 压缩失效,
+	// 原始 P/D 动辄上千像素直接进卡尔曼, 表现为准星剧烈乱晃。
+	// 独立版(YoloAim config/default.json + dist/config/user.json)三项均为 9900。
+	// 旧版本插件曾把这三项随其他字段一起删除过, 导致已有配置里存的是 0。
+	// 此处检测「限幅为 0 但用户确实在用 AiMod(kp 非 0)」的组合并回填 9900。
+	if (tf->externalKpX != 0.0f || tf->externalKpY != 0.0f) {
+		bool needFix = false;
+		if (tf->externalKpLimit == 0.0f) { tf->externalKpLimit = 9900.0f; needFix = true; }
+		if (tf->externalKiLimit == 0.0f) { tf->externalKiLimit = 9900.0f; needFix = true; }
+		if (tf->externalKdLimit == 0.0f) { tf->externalKdLimit = 9900.0f; needFix = true; }
+		if (needFix) {
+			obs_log(LOG_WARNING,
+				"[AiMod] 限幅参数为 0(旧配置残留), 已自动回填 9900 —— "
+				"否则 atan2 压缩失效会导致输出量级失控/准星乱晃。"
+				"当前: kpL=%.1f kiL=%.1f kdL=%.1f",
+				tf->externalKpLimit, tf->externalKiLimit, tf->externalKdLimit);
+			// 回写 settings, 避免每次启动都触发一次
+			obs_data_set_double(settings, "external_kp_limit", tf->externalKpLimit);
+			obs_data_set_double(settings, "external_ki_limit", tf->externalKiLimit);
+			obs_data_set_double(settings, "external_kd_limit", tf->externalKdLimit);
+		}
+	}
+
 		// 自适应PID控制器参数（全局）
 		tf->adaptivePidKp = (float)obs_data_get_double(settings, "adaptive_pid_kp");
 		tf->adaptivePidKi = (float)obs_data_get_double(settings, "adaptive_pid_ki");
@@ -3120,6 +3306,21 @@ tf->aimOutputMax = (float)obs_data_get_double(settings, "aim_output_max");
 		tf->adaptivePidIntegralGainThreshold = (float)obs_data_get_double(settings, "adaptive_pid_integral_gain_threshold");
 		tf->adaptivePidIntegralGainRate = (float)obs_data_get_double(settings, "adaptive_pid_integral_gain_rate");
 		tf->adaptivePidOutputLimit = (float)obs_data_get_double(settings, "adaptive_pid_output_limit");
+		// 目标评分权重 / 速度前馈 / 速度增益调度 / 人形轨迹
+		tf->targetScoreWeightDist = (float)obs_data_get_double(settings, "target_score_weight_dist");
+		tf->targetScoreWeightConf = (float)obs_data_get_double(settings, "target_score_weight_conf");
+		tf->targetScoreWeightClass = (float)obs_data_get_double(settings, "target_score_weight_class");
+		tf->velocityFeedforward = (float)obs_data_get_double(settings, "velocity_feedforward");
+		tf->adaptiveSpeedScheduleEnabled = obs_data_get_bool(settings, "adaptive_speed_schedule_enabled");
+		tf->adaptiveSpeedLoSpeed = (float)obs_data_get_double(settings, "adaptive_speed_lo_speed");
+		tf->adaptiveSpeedHiSpeed = (float)obs_data_get_double(settings, "adaptive_speed_hi_speed");
+		tf->adaptiveSpeedScaleLoKp = (float)obs_data_get_double(settings, "adaptive_speed_scale_lo_kp");
+		tf->adaptiveSpeedScaleLoKd = (float)obs_data_get_double(settings, "adaptive_speed_scale_lo_kd");
+		tf->adaptiveSpeedScaleHiKp = (float)obs_data_get_double(settings, "adaptive_speed_scale_hi_kp");
+		tf->adaptiveSpeedScaleHiKd = (float)obs_data_get_double(settings, "adaptive_speed_scale_hi_kd");
+		tf->enableHumanTrajectory = obs_data_get_bool(settings, "enable_human_trajectory");
+		tf->trajectoryModelPath = obs_data_get_string(settings, "trajectory_model_path");
+		tf->trajectoryPoints = (int)obs_data_get_int(settings, "trajectory_points");
 
 		bool hasEnabledConfig = false;
 	for (int i = 0; i < 5; i++) {
@@ -3211,6 +3412,10 @@ tf->aimOutputMax = (float)obs_data_get_double(settings, "aim_output_max");
 	tf->udpPort = (int)obs_data_get_int(settings, "udp_port");
 	startUdpReceiver(tf.get());
 
+	tf->ndiEnabled = obs_data_get_bool(settings, "ndi_enabled");
+	tf->ndiSourceName = obs_data_get_string(settings, "ndi_source_name");
+	startNdiReceiver(tf.get());
+
 	tf->isDisabled = false;
 }
 
@@ -3287,25 +3492,79 @@ static bool testMAKCUConnection(obs_properties_t *props, obs_property_t *propert
         return true;
     }
 
-    int currentConfig = tf->currentConfigIndex;
-    std::string port = tf->mouseConfigs[currentConfig].makcuPort;
-    int baudRate = tf->mouseConfigs[currentConfig].makcuBaudRate;
+    const int cfg = tf->currentConfigIndex;
+    const std::string port = tf->mouseConfigs[cfg].makcuPort;
+    const int baudRate = tf->mouseConfigs[cfg].makcuBaudRate;
 
-    MAKCUMouseController tempController(port, baudRate);
-
-    bool isConnected = tempController.isConnected();
-
-    if (isConnected) {
-        bool commSuccess = tempController.testCommunication();
-        if (commSuccess) {
-            MessageBoxA(NULL, "MAKCU连接成功，通信正常", "连接测试", MB_OK | MB_ICONINFORMATION);
-        } else {
-            MessageBoxA(NULL, "MAKCU连接成功，但通信失败", "连接测试", MB_OK | MB_ICONWARNING);
-        }
-    } else {
-        MessageBoxA(NULL, "MAKCU连接失败", "连接测试", MB_OK | MB_ICONERROR);
+    if (port.empty()) {
+showMessageBox("未设置串口号。\n\n"
+            "请在「MAKCU 串口」里选择或填写端口号(如 COM3)。\n"
+            "可以点「测试连接」旁的下拉箭头查看系统检测到的设备。", "MAKCU 连接测试", MB_OK | MB_ICONWARNING);
+        return true;
     }
 
+    // 若正式控制器已经占用了这个串口, 复用它的连接做测试, 避免抢占导致两边都异常。
+    MAKCUMouseController::MoveTestResult res;
+    bool reused = false;
+    if (tf->mouseController) {
+        // 基类未暴露 isConnected, 先 dynamic_cast 到 MAKCU 再查
+        auto *mak = dynamic_cast<MAKCUMouseController*>(tf->mouseController.get());
+        if (mak && mak->getControllerType() == ControllerType::MAKCU && mak->isConnected()) {
+            res = mak->runMoveTest();
+            reused = true;
+        }
+    }
+
+    if (!reused) {
+        // 未占用: 新建一个临时控制器(析构时自动断开)
+        MAKCUMouseController tempController(port, baudRate);
+        res = tempController.runMoveTest();
+    }
+
+    // ---- 组装结果 ----
+    std::string msg;
+    if (!res.connected) {
+        // 失败时给出可操作的排查方向
+        std::string avail;
+        auto ports = MAKCUMouseController::listAvailablePorts();
+        for (size_t i = 0; i < ports.size(); ++i) {
+            if (i) avail += ", ";
+            avail += ports[i];
+        }
+        msg = "无法连接到 " + res.port + "\n\n";
+        msg += "端口被占用? 关闭其他占用串口的软件后重试。\n";
+        msg += "波特率不匹配? 试试 115200 / 4000000。\n";
+        if (avail.empty()) {
+            msg += "\n系统未检测到任何 MAKCU 设备, 请检查 USB 连接与供电。";
+        } else {
+            msg += "\n系统检测到的设备: " + avail;
+        }
+showMessageBox(msg, "MAKCU 连接测试", MB_OK | MB_ICONERROR);
+        return true;
+    }
+
+    // 已连接
+    const int rate = res.okFrames * 100 / (res.sentFrames > 0 ? res.sentFrames : 1);
+    msg = "已连接到 " + res.port + "  @  " + std::to_string(res.baudRate) + " bps\n";
+    if (!res.version.empty()) {
+        msg += "固件版本: " + res.version + "\n";
+    }
+    if (res.vid || res.pid) {
+        char idb[64];
+        snprintf(idb, sizeof(idb), "VID:PID = %04X:%04X  %s\n",
+                 res.vid, res.pid, res.description.c_str());
+        msg += idb;
+    }
+    msg += "\n移动测试: " + std::to_string(res.okFrames) + "/" +
+           std::to_string(res.sentFrames) + " 帧成功 (" + std::to_string(rate) + "%)\n";
+    if (reused) {
+        msg += "(复用当前活动的连接)\n";
+    }
+    msg += "\n如果光标没动, 说明指令已发出但硬件未执行 ——\n"
+           "检查 MAKCU 是否上电、接线是否松动、固件是否支持 4Mbps 高速模式。";
+
+    const UINT icon = (res.versionOk && rate >= 90) ? MB_ICONINFORMATION : MB_ICONWARNING;
+    showMessageBox(msg, "MAKCU 连接测试", MB_OK | icon);
     return true;
 }
 
@@ -3347,7 +3606,7 @@ static bool saveConfigCallback(obs_properties_t *props, obs_property_t *property
     FILE* f = fopen(filePath.c_str(), "w");
     if (!f) {
         obs_data_release(settings);
-        MessageBoxA(NULL, "无法打开文件进行写入！", "错误", MB_OK | MB_ICONERROR);
+showMessageBox("无法打开文件进行写入！", "错误", MB_OK | MB_ICONERROR);
         return true;
     }
     
@@ -3376,21 +3635,6 @@ static bool saveConfigCallback(obs_properties_t *props, obs_property_t *property
         
         snprintf(propName, sizeof(propName), "makcu_baud_rate_%d", i);
         fprintf(f, "      \"makcuBaudRate\": %d,\n", (int)obs_data_get_int(settings, propName));
-        
-        snprintf(propName, sizeof(propName), "p_min_%d", i);
-        fprintf(f, "      \"pMin\": %.4f,\n", obs_data_get_double(settings, propName));
-        
-        snprintf(propName, sizeof(propName), "p_max_%d", i);
-        fprintf(f, "      \"pMax\": %.4f,\n", obs_data_get_double(settings, propName));
-        
-        snprintf(propName, sizeof(propName), "p_slope_%d", i);
-        fprintf(f, "      \"pSlope\": %.4f,\n", obs_data_get_double(settings, propName));
-        
-        snprintf(propName, sizeof(propName), "d_%d", i);
-        fprintf(f, "      \"d\": %.4f,\n", obs_data_get_double(settings, propName));
-        
-        snprintf(propName, sizeof(propName), "derivative_filter_alpha_%d", i);
-        fprintf(f, "      \"derivativeFilterAlpha\": %.4f,\n", obs_data_get_double(settings, propName));
         
         snprintf(propName, sizeof(propName), "aim_smoothing_x_%d", i);
         fprintf(f, "      \"aimSmoothingX\": %.4f,\n", obs_data_get_double(settings, propName));
@@ -3466,7 +3710,7 @@ static bool saveConfigCallback(obs_properties_t *props, obs_property_t *property
     fclose(f);
     obs_data_release(settings);
     
-    MessageBoxA(NULL, ("配置已保存到:\n" + filePath).c_str(), "成功", MB_OK | MB_ICONINFORMATION);
+showMessageBox("配置已保存到:\n" + filePath, "成功", MB_OK | MB_ICONINFORMATION);
 
     return true;
 }
@@ -3502,7 +3746,7 @@ static bool loadConfigCallback(obs_properties_t *props, obs_property_t *property
     std::string filePath = szFile;
     FILE* f = fopen(filePath.c_str(), "r");
     if (!f) {
-        MessageBoxA(NULL, "无法打开文件！", "错误", MB_OK | MB_ICONERROR);
+showMessageBox("无法打开文件！", "错误", MB_OK | MB_ICONERROR);
         return true;
     }
     
@@ -3605,31 +3849,6 @@ static bool loadConfigCallback(obs_properties_t *props, obs_property_t *property
         snprintf(propName, sizeof(propName), "makcu_baud_rate_%d", i);
         if (findValueInConfig(i, "makcuBaudRate", val)) {
             obs_data_set_int(settings, propName, atoi(val.c_str()));
-        }
-        
-        snprintf(propName, sizeof(propName), "p_min_%d", i);
-        if (findValueInConfig(i, "pMin", val)) {
-            obs_data_set_double(settings, propName, atof(val.c_str()));
-        }
-        
-        snprintf(propName, sizeof(propName), "p_max_%d", i);
-        if (findValueInConfig(i, "pMax", val)) {
-            obs_data_set_double(settings, propName, atof(val.c_str()));
-        }
-        
-        snprintf(propName, sizeof(propName), "p_slope_%d", i);
-        if (findValueInConfig(i, "pSlope", val)) {
-            obs_data_set_double(settings, propName, atof(val.c_str()));
-        }
-        
-        snprintf(propName, sizeof(propName), "d_%d", i);
-        if (findValueInConfig(i, "d", val)) {
-            obs_data_set_double(settings, propName, atof(val.c_str()));
-        }
-        
-        snprintf(propName, sizeof(propName), "derivative_filter_alpha_%d", i);
-        if (findValueInConfig(i, "derivativeFilterAlpha", val)) {
-            obs_data_set_double(settings, propName, atof(val.c_str()));
         }
         
         snprintf(propName, sizeof(propName), "aim_smoothing_x_%d", i);
@@ -3744,7 +3963,7 @@ static bool loadConfigCallback(obs_properties_t *props, obs_property_t *property
     }
     
     obs_data_release(settings);
-    MessageBoxA(NULL, ("配置已从:\n" + filePath + "\n加载").c_str(), "成功", MB_OK | MB_ICONINFORMATION);
+showMessageBox("配置已从:\n" + filePath + "\n加载", "成功", MB_OK | MB_ICONINFORMATION);
 
     return true;
 }
@@ -4872,6 +5091,52 @@ void startUdpReceiver(yolo_detector_filter *filter)
 	}
 }
 
+// ============================================================================
+// NDI 直收通道启停 (滤镜设置变化时调用)。
+// 与 UDP 完全同构: 接收线程把 BGRA 整帧推进推理四缓冲, 并更新浮窗基础帧。
+// ============================================================================
+void startNdiReceiver(yolo_detector_filter *filter)
+{
+	// UDP 优先: 两者同时开启时只跑 UDP, 避免两路画面抢同一个推理队列
+	bool want = filter->ndiEnabled && !filter->udpEnabled;
+	bool running = filter->ndiReceiver && filter->ndiReceiver->isRunning();
+
+	if (want && !running) {
+		// 源名变了要重连
+		if (filter->ndiReceiver) {
+			filter->ndiReceiver->stop();
+			filter->ndiReceiver.reset();
+		}
+		filter->ndiReceiver = std::make_unique<NdiReceiver>();
+		bool ok = filter->ndiReceiver->start(
+			filter->ndiSourceName, [filter](const cv::Mat &bgra) {
+				if (!filter->ndiEnabled || filter->udpEnabled) {
+					return; // 已停用/被 UDP 接管, 丢弃残留帧
+				}
+				int w = bgra.cols;
+				int h = bgra.rows;
+				filter->ndiFrameWidth = w;
+				filter->ndiFrameHeight = h;
+#ifdef _WIN32
+				if (filter->showFloatingWindow) {
+					updateFloatingWindowFrame(filter, bgra);
+					// NDI 模式 video_render 提前 return, 需主动触发浮窗重绘
+					renderFloatingWindow(filter);
+				}
+#endif
+				// NDI 帧无 region 裁切概念: 全帧交给推理
+				publishFrameToInference(filter, bgra, w, h, 0, 0, w, h);
+			});
+		if (!ok) {
+			obs_log(LOG_WARNING, "[NDI] 启动失败: %s",
+				filter->ndiReceiver ? filter->ndiReceiver->lastError().c_str() : "未知原因");
+		}
+	} else if (!want && running) {
+		filter->ndiReceiver->stop();
+		filter->ndiReceiver.reset();
+	}
+}
+
 void inferenceThreadWorker(yolo_detector_filter *filter)
 {
 	obs_log(LOG_INFO, "[YOLO Detector] Async inference thread started (4-buffer mode)");
@@ -5196,15 +5461,11 @@ if (modelSnap) {
 						}
 					}
 					
-					for (int i = 0; i < n; ++i) {
-						if (!detectionMatched[i]) {
-							newDetections[i].trackId = filter->nextTrackId++;
-							newDetections[i].lostFrames = 0;
-							trackedDetections.push_back(newDetections[i]);
-						}
-					}
-					
-					for (int j = 0; j < m; ++j) {
+				// 注:未匹配检测在此处不立即创建新ID —— 必须先让重识别尝试认领旧ID,
+				// 否则下面 lostTargets 循环里的 detectionMatched[i]==false 条件永远不成立,
+				// 重识别形同虚设。新ID统一在重识别之后分配(见下方注释块)。
+				
+				for (int j = 0; j < m; ++j) {
 						if (!trackMatched[j]) {
 							trackedTargets[j].lostFrames++;
 							if (trackedTargets[j].lostFrames <= filter->maxLostFrames) {
@@ -5269,11 +5530,23 @@ if (modelSnap) {
 									break;
 								}
 							}
-							
+
 							if (it != filter->lostTargets.end()) {
-								++it;
+									++it;
 							}
 						}
+					}
+
+					// 重识别结束后,仍无 ID 的检测才是真正的新目标 —— 此时才分配新 ID。
+					// (放在此处而非匹配之后,是为了让上面的重识别循环有机会先认领旧 ID;
+					//  早期版本在这里就发 ID 且不置 detectionMatched,导致同一检测被 push 两次。)
+					for (int i = 0; i < n; ++i) {
+							if (!detectionMatched[i]) {
+									newDetections[i].trackId = filter->nextTrackId++;
+									newDetections[i].lostFrames = 0;
+									trackedDetections.push_back(newDetections[i]);
+									detectionMatched[i] = true;
+							}
 					}
 				}
 				}  // end of else (原有追踪逻辑)
@@ -6180,11 +6453,6 @@ void yolo_detector_filter_video_tick(void *data, float seconds)
 		mcConfig.enableMouseControl = true;
 		mcConfig.hotkeyVirtualKey = cfg.hotkey;
 		mcConfig.fovRadiusPixels = tf->useDynamicFOV ? static_cast<int>(tf->currentFovRadius) : tf->fovRadius;
-		mcConfig.pidPMin = cfg.pMin;
-		mcConfig.pidPMax = cfg.pMax;
-		mcConfig.pidPSlope = cfg.pSlope;
-		mcConfig.pidD = cfg.d;
-		mcConfig.pidI = cfg.i;
 		mcConfig.maxPixelMove = cfg.maxPixelMove;
 		mcConfig.deadZonePixels = cfg.deadZonePixels;
 		mcConfig.sourceCanvasPosX = 0.0f;
@@ -6198,9 +6466,6 @@ void yolo_detector_filter_video_tick(void *data, float seconds)
 		mcConfig.screenWidth = cfg.screenWidth;
 		mcConfig.screenHeight = cfg.screenHeight;
 		mcConfig.targetYOffset = cfg.targetYOffset;
-		mcConfig.derivativeFilterAlpha = cfg.derivativeFilterAlpha;
-		mcConfig.adaptivePGainRate = cfg.adaptivePGainRate;
-		mcConfig.dTermScale = cfg.dTermScale;
 		mcConfig.controllerType = static_cast<ControllerType>(cfg.controllerType);
 		mcConfig.makcuPort = cfg.makcuPort;
 		mcConfig.makcuBaudRate = cfg.makcuBaudRate;
@@ -6223,10 +6488,6 @@ void yolo_detector_filter_video_tick(void *data, float seconds)
 		mcConfig.targetSwitchDelayMs = tf->targetSwitchDelayMs;
 		mcConfig.targetSwitchTolerance = tf->targetSwitchTolerance;
 		// 积分参数
-		mcConfig.integralLimit = cfg.integralLimit;
-		mcConfig.integralRate = cfg.integralRate;
-		mcConfig.pGainRampInitialScale = cfg.pGainRampInitialScale;
-		mcConfig.pGainRampDuration = cfg.pGainRampDuration;
 		mcConfig.predictionWeightX = cfg.predictionWeightX;
 		mcConfig.predictionWeightY = cfg.predictionWeightY;
 		// 持续自瞄和自动压枪参数
@@ -6273,15 +6534,51 @@ void yolo_detector_filter_video_tick(void *data, float seconds)
 		mcConfig.oneEuroMinCutoff = cfg.oneEuroMinCutoff;
 		mcConfig.oneEuroBeta = cfg.oneEuroBeta;
 		mcConfig.oneEuroDCutoff = cfg.oneEuroDCutoff;
-		// SlewRate控制器参数（全局参数，从 tf-> 读取）
-		mcConfig.slewRateEnabled = tf->slewRateEnabled;
-		mcConfig.slewRateOutputGain = tf->slewRateOutputGain;
-		mcConfig.slewRateResponseSmoothing = tf->slewRateResponseSmoothing;
-		mcConfig.slewRateApproachDamping = tf->slewRateApproachDamping;
-		mcConfig.slewRateUpdateIntervalMs = tf->slewRateUpdateIntervalMs;
-		mcConfig.slewRateNormalizationScale = tf->slewRateNormalizationScale;
 		// 自适应PID控制器参数（全局参数，从 tf-> 读取）
+		mcConfig.pidPMin = cfg.pMin;
+		mcConfig.pidPMax = cfg.pMax;
+		mcConfig.pidPSlope = cfg.pSlope;
+		mcConfig.pidD = cfg.d;
+		mcConfig.pidI = cfg.i;
+		mcConfig.derivativeFilterAlpha = cfg.derivativeFilterAlpha;
+		mcConfig.adaptivePGainRate = cfg.adaptivePGainRate;
+		mcConfig.dTermScale = cfg.dTermScale;
+		mcConfig.integralLimit = cfg.integralLimit;
+		mcConfig.integralRate = cfg.integralRate;
+		mcConfig.pGainRampInitialScale = cfg.pGainRampInitialScale;
+		mcConfig.pGainRampDuration = cfg.pGainRampDuration;
 		mcConfig.adaptivePidKp = tf->adaptivePidKp;
+		mcConfig.targetScoreWeightDist = tf->targetScoreWeightDist;
+		mcConfig.targetScoreWeightConf = tf->targetScoreWeightConf;
+		mcConfig.targetScoreWeightClass = tf->targetScoreWeightClass;
+		// 控制器侧按 det.classId 直接索引 targetClassPriority, 而解析结果是
+		// 按 targetClasses 的顺序 —— 这里重排成 classId 索引, 否则类别 0/2 填
+		// "1.0, 2.0" 会被错当成 classId 1=1.0, classId 2=2.0。
+		mcConfig.targetClassPriority.assign((size_t)(tf->targetClassId >= 0 ? tf->targetClassId : 0) + 1, 1.0f);
+		{
+			int maxClassId = -1;
+			for (int cid : tf->targetClasses) {
+				if (cid > maxClassId) maxClassId = cid;
+			}
+			if (tf->targetClassId > maxClassId) maxClassId = tf->targetClassId;
+			if (maxClassId >= 0) {
+				mcConfig.targetClassPriority.assign((size_t)maxClassId + 1, 1.0f);
+				for (size_t i = 0; i < tf->targetClasses.size() && i < tf->targetClassPriority.size(); ++i) {
+					mcConfig.targetClassPriority[(size_t)tf->targetClasses[i]] = tf->targetClassPriority[i];
+				}
+			}
+		}
+		mcConfig.velocityFeedforward = tf->velocityFeedforward;
+		mcConfig.adaptiveSpeedScheduleEnabled = tf->adaptiveSpeedScheduleEnabled;
+		mcConfig.adaptiveSpeedLoSpeed = tf->adaptiveSpeedLoSpeed;
+		mcConfig.adaptiveSpeedHiSpeed = tf->adaptiveSpeedHiSpeed;
+		mcConfig.adaptiveSpeedScaleLoKp = tf->adaptiveSpeedScaleLoKp;
+		mcConfig.adaptiveSpeedScaleLoKd = tf->adaptiveSpeedScaleLoKd;
+		mcConfig.adaptiveSpeedScaleHiKp = tf->adaptiveSpeedScaleHiKp;
+		mcConfig.adaptiveSpeedScaleHiKd = tf->adaptiveSpeedScaleHiKd;
+		mcConfig.enableHumanTrajectory = tf->enableHumanTrajectory;
+		mcConfig.trajectoryModelPath = tf->trajectoryModelPath;
+		mcConfig.trajectoryPoints = tf->trajectoryPoints;
 		mcConfig.adaptivePidKi = tf->adaptivePidKi;
 		mcConfig.adaptivePidKd = tf->adaptivePidKd;
 		mcConfig.adaptivePidDeadZone = tf->adaptivePidDeadZone;
@@ -6300,16 +6597,10 @@ void yolo_detector_filter_video_tick(void *data, float seconds)
 		mcConfig.ghostNoiseIntensity = cfg.ghostNoiseIntensity;
 		mcConfig.ghostVerticalSnapRatio = cfg.ghostVerticalSnapRatio;
 		mcConfig.ghostNoiseFreq = cfg.ghostNoiseFreq;
-		// 算法选择（使用全局设置）
-		// 0=AdvancedPID, 1=ExternalPID, 2=AimController, 3=SlewRate, 4=AdaptivePID
-		switch (tf->algorithmTypeGlobal) {
-			case 0: mcConfig.algorithmType = AlgorithmType::AdvancedPID; break;
-			case 1: mcConfig.algorithmType = AlgorithmType::ExternalPID; break;
-			case 2: mcConfig.algorithmType = AlgorithmType::AimController; break;
-			case 3: mcConfig.algorithmType = AlgorithmType::SlewRate; break;
-			case 4: mcConfig.algorithmType = AlgorithmType::AdaptivePID; break;
-			default: mcConfig.algorithmType = AlgorithmType::AdvancedPID; break;
-		}
+		// 算法选择（使用全局设置）0=AdvancedPID, 1=AiModPID
+		mcConfig.algorithmType = (tf->algorithmTypeGlobal == 1)
+			? AlgorithmType::AiModPID
+			: AlgorithmType::AdvancedPID;
 		// 专业PID参数
 		mcConfig.externalKpX = tf->externalKpX;
 		mcConfig.externalKiX = tf->externalKiX;
@@ -6328,17 +6619,6 @@ void yolo_detector_filter_video_tick(void *data, float seconds)
 		mcConfig.externalOutputLimit = tf->externalOutputLimit;
 		mcConfig.externalKiRate = tf->externalKiRate;
 		mcConfig.externalKiDeadband = tf->externalKiDeadband;
-		// aim 控制器参数同步到控制器配置
-		mcConfig.aimKp = tf->aimKp;
-		mcConfig.aimKi = tf->aimKi;
-		mcConfig.aimKd = tf->aimKd;
-		mcConfig.aimNoiseEnabled = tf->aimNoiseEnabled;
-		mcConfig.aimNoiseAmplitude = tf->aimNoiseAmplitude;
-		mcConfig.aimPredictionWeightX = tf->aimPredictionWeightX;
-		mcConfig.aimPredictionWeightY = tf->aimPredictionWeightY;
-		mcConfig.aimRampTime = tf->aimRampTime;
-		mcConfig.aimInitScale = tf->aimInitScale;
-		mcConfig.aimOutputMax = tf->aimOutputMax;
 		// 神经网络轨迹生成器参数
 		mcConfig.enableNeuralPath = cfg.enableNeuralPath;
 		mcConfig.neuralPathPoints = cfg.neuralPathPoints;
@@ -6582,6 +6862,14 @@ void yolo_detector_filter_video_render(void *data, gs_effect_t *_effect)
 	// UDP 直收模式: 画面由 UDP 解码回调注入推理队列 (绕过 OBS 渲染管线),
 	// 这里跳过 OBS 场景输出, 不捕获 target 帧, 推理完全由 UDP 帧驱动。
 	if (tf->udpEnabled && tf->udpReceiver && tf->udpReceiver->isRunning()) {
+		if (tf->source) {
+			obs_source_skip_video_filter(tf->source);
+		}
+		return;
+	}
+
+	// NDI 直收模式: 同上, 画面由 NDI 接收线程驱动。
+	if (tf->ndiEnabled && tf->ndiReceiver && tf->ndiReceiver->isRunning()) {
 		if (tf->source) {
 			obs_source_skip_video_filter(tf->source);
 		}

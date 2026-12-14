@@ -5,6 +5,7 @@
 #include <plugin-support.h>
 #include <cmath>
 #include <algorithm>
+#include "SpeedGainSchedule.hpp"
 
 AbstractMouseController::AbstractMouseController()
     : cachedScreenWidth(0)
@@ -101,18 +102,60 @@ void AbstractMouseController::updateConfig(const MouseControllerConfig& newConfi
         config.externalPredictX != newConfig.externalPredictX ||
         config.externalPredictY != newConfig.externalPredictY ||
         config.externalRateX != newConfig.externalRateX ||
-        config.externalRateY != newConfig.externalRateY
+        config.externalRateY != newConfig.externalRateY ||
+        config.externalKiMode != newConfig.externalKiMode ||
+        config.externalKpLimit != newConfig.externalKpLimit ||
+        config.externalKiLimit != newConfig.externalKiLimit ||
+        config.externalKdLimit != newConfig.externalKdLimit ||
+        config.externalOutputLimit != newConfig.externalOutputLimit ||
+        config.externalKiRate != newConfig.externalKiRate ||
+        config.externalKiDeadband != newConfig.externalKiDeadband
     );
     
     config = newConfig;
-    
+
     // 外部PID参数变化时重置初始化状态
     if (externalPidParamsChanged) {
         externalPidInitialized_ = false;
         externalPidX.reset();
         externalPidY.reset();
+        // AiMod PID 复用同一批 external_* 参数, 变化时标记待重建。
+        aimodInitialized_ = false;
     }
-    
+    // 记录到成员(供 tick 的 AiMod 分支检测参数变化) —— 对齐独立版
+    externalPidParamsChanged_ = externalPidParamsChanged;
+
+    // AiMod 参数变化 → 立即重建。
+    // 必须在此处重建而不是只依赖 tick: tick() 在 shouldAim==false 时会提前 return,
+    // 若只在 tick 里判 aimodInitialized_, 参数改动要等到下次真正瞄准时才生效。
+    // (对齐独立版 YoloAim vendor/src/AbstractMouseController.cpp:139-142)
+    if (config.algorithmType == AlgorithmType::AiModPID &&
+        (externalPidParamsChanged_ || !aimodInitialized_)) {
+        rebuildAiModPid();
+    }
+
+    // 人形轨迹: 模型路径变化时重新加载(开环输出整形层)。
+    // 模型缺失/解析失败时保留默认单峰速度包络(生成器内部已处理)。
+    if (config.enableHumanTrajectory && !config.trajectoryModelPath.empty()) {
+        static std::string lastModelPath;
+        if (!humanTrajModelLoaded_ || lastModelPath != config.trajectoryModelPath) {
+            ya::TrajectoryModel m;
+            if (ya::load_model(config.trajectoryModelPath, m)) {
+                m.points = config.trajectoryPoints > 0 ? config.trajectoryPoints : m.points;
+                humanTraj_.set_model(m);
+                humanTrajModelLoaded_ = true;
+                lastModelPath = config.trajectoryModelPath;
+                obs_log(LOG_INFO, "[HumanTraj] 模型已加载: %s (%d 样本, %d 点)",
+                        config.trajectoryModelPath.c_str(), m.samples_used, m.points);
+            } else {
+                humanTrajModelLoaded_ = false;
+                obs_log(LOG_WARNING,
+                        "[HumanTraj] 模型加载失败: %s (将使用默认单峰速度包络)",
+                        config.trajectoryModelPath.c_str());
+            }
+        }
+    }
+
     config.bezierCurvature = std::clamp(config.bezierCurvature, 0.0f, 1.0f);
     config.bezierRandomness = std::clamp(config.bezierRandomness, 0.0f, 0.5f);
     
@@ -257,6 +300,40 @@ void AbstractMouseController::setDetections(const std::vector<Detection>& detect
     std::lock_guard<std::mutex> lock(mutex);
     currentDetections = detections;
     lastDetectionsUpdate_ = std::chrono::steady_clock::now();
+}
+
+void AbstractMouseController::rebuildAiModPid()
+{
+    // 诊断: 打印实际下发的 AiMod 参数(验证设置界面修改是否真到达控制器)
+    // 限幅三项一并打印: 一旦为 0, atan2 压缩会整条失效, 输出量级完全失控。
+    obs_log(LOG_INFO,
+            "[AiMod] 参数重建 kpX=%.1f kpY=%.1f kiY=%.1f rateY=%.2f predY=%.1f | LIMITS kiMode=%d kpL=%.1f kiL=%.1f kdL=%.1f outL=%.1f kiRate=%.4f deadband=%.2f",
+            config.externalKpX, config.externalKpY, config.externalKiY,
+            config.externalRateY, config.externalPredictY,
+            static_cast<int>(config.externalKiMode), config.externalKpLimit,
+            config.externalKiLimit, config.externalKdLimit, config.externalOutputLimit,
+            config.externalKiRate, config.externalKiDeadband);
+
+    // AiMod 原版 setName("1458679219") = fixedId, init 守卫才通过
+    aimodPidX_.InitializeName("1458679219");
+    aimodPidY_.InitializeName("1458679219");
+
+    aimodPidX_.init(config.externalKpX, config.externalKiX, config.externalKdX,
+                    config.externalPredictX, config.externalRateX);
+    aimodPidY_.init(config.externalKpY, config.externalKiY, config.externalKdY,
+                    config.externalPredictY, config.externalRateY);
+
+    aimodPidX_.setBase(static_cast<int>(config.externalKiMode),
+                       config.externalKpLimit, config.externalKiLimit,
+                       config.externalKdLimit, config.externalOutputLimit,
+                       config.externalKiRate, config.externalKiDeadband);
+    aimodPidY_.setBase(static_cast<int>(config.externalKiMode),
+                       config.externalKpLimit, config.externalKiLimit,
+                       config.externalKdLimit, config.externalOutputLimit,
+                       config.externalKiRate, config.externalKiDeadband);
+
+    aimodInitialized_ = true;
+    externalPidParamsChanged_ = false;  // 已应用, 清标记(对齐独立版)
 }
 
 void AbstractMouseController::setDetectionsWithFrameSize(const std::vector<Detection>& detections, int frameWidth, int frameHeight, int cropX, int cropY)
@@ -699,10 +776,7 @@ void AbstractMouseController::tick()
         const char* algoName = "UNKNOWN";
         switch (config.algorithmType) {
             case AlgorithmType::AdvancedPID:  algoName = "AdvancedPID"; break;
-            case AlgorithmType::ExternalPID:  algoName = "ExternalPID(mpid)"; break;
-            case AlgorithmType::AimController:algoName = "AimController(ChrisPID)"; break;
-            case AlgorithmType::SlewRate:     algoName = "SlewRate"; break;
-            case AlgorithmType::AdaptivePID:  algoName = "AdaptivePID"; break;
+            case AlgorithmType::AiModPID:     algoName = "AiModPID"; break;
         }
         obs_log(LOG_INFO, "[%s] ALGO_DISPATCH: algo=%d(%s) err=(%.2f,%.2f) dist=%.2f fov=%d maxMove=%.2f deadZone=%.2f dt=%.4fs lastApplied=%d",
                 getLogPrefix(),
@@ -713,6 +787,7 @@ void AbstractMouseController::tick()
     }
 
     switch (config.algorithmType) {
+
         case AlgorithmType::AdvancedPID: {
             // 高级PID（动态P增益+自适应D+卡尔曼滤波输出级联
             if (lastAppliedAlgorithm_ != AlgorithmType::AdvancedPID) {
@@ -721,36 +796,49 @@ void AbstractMouseController::tick()
                 lastAppliedAlgorithm_ = AlgorithmType::AdvancedPID;
             }
 
+            // 共用前置滤波链: Smith 延迟补偿 + IMM/VB/导数 预测补偿
+            // (与自适应PID 共用; 预测后的误差参与P/I/D 全链)
+            float advErrorX = errorX, advErrorY = errorY;
+            float aSmithDx = 0.0f, aSmithDy = 0.0f;
+            float aPredAddX = 0.0f, aPredAddY = 0.0f;
+            float aPredVelX = 0.0f, aPredVelY = 0.0f;
+            float aPredGated = 0.0f;
+            bool aSmithOn = false;
+            applyPredictorChain(errorX, errorY, advErrorX, advErrorY,
+                                aSmithDx, aSmithDy, aPredAddX, aPredAddY,
+                                aPredVelX, aPredVelY, aPredGated, aSmithOn);
+
+
             float pX = calculateDynamicP(distance) * getCurrentPGain();
             float pY = pX;
             float adaptiveFactorX = 0.0f, adaptiveFactorY = 0.0f;
 
-            float deltaErrorX = errorX - pidPreviousErrorX;
-            float deltaErrorY = errorY - pidPreviousErrorY;
-            float dX = calculateAdaptiveD(distance, deltaErrorX, errorX, adaptiveFactorX);
-            float dY = calculateAdaptiveD(distance, deltaErrorY, errorY, adaptiveFactorY);
+            float deltaErrorX = advErrorX - pidPreviousErrorX;
+            float deltaErrorY = advErrorY - pidPreviousErrorY;
+            float dX = calculateAdaptiveD(distance, deltaErrorX, advErrorX, adaptiveFactorX);
+            float dY = calculateAdaptiveD(distance, deltaErrorY, advErrorY, adaptiveFactorY);
             filteredDeltaErrorX = 0.7f * filteredDeltaErrorX + 0.3f * deltaErrorX;
             filteredDeltaErrorY = 0.7f * filteredDeltaErrorY + 0.3f * deltaErrorY;
 
             // 积分项带自适应死区
             const float iDeadZone = 1.0f;
-            if (std::abs(errorX) > iDeadZone) {
+            if (std::abs(advErrorX) > iDeadZone) {
                 integralGainX = std::clamp(integralGainX + 0.01f, 0.0f, 1.0f);
             } else {
                 integralGainX = std::clamp(integralGainX - 0.02f, 0.0f, 1.0f);
             }
-            if (std::abs(errorY) > iDeadZone) {
+            if (std::abs(advErrorY) > iDeadZone) {
                 integralGainY = std::clamp(integralGainY + 0.01f, 0.0f, 1.0f);
             } else {
                 integralGainY = std::clamp(integralGainY - 0.02f, 0.0f, 1.0f);
             }
-            integralX = std::clamp(integralX + errorX * deltaTime, -config.integralLimit, config.integralLimit);
-            integralY = std::clamp(integralY + errorY * deltaTime, -config.integralLimit, config.integralLimit);
+            integralX = std::clamp(integralX + advErrorX * deltaTime, -config.integralLimit, config.integralLimit);
+            integralY = std::clamp(integralY + advErrorY * deltaTime, -config.integralLimit, config.integralLimit);
             float iX = config.pidI * integralGainX * integralX;
             float iY = config.pidI * integralGainY * integralY;
 
-            float rawOutX = pX * errorX + iX + dX;
-            float rawOutY = pY * errorY + iY + dY;
+            float rawOutX = pX * advErrorX + iX + dX;
+            float rawOutY = pY * advErrorY + iY + dY;
 
             // 两级卡尔曼输出滤波
             float filteredX = kalmanOutputX.update(rawOutX);
@@ -762,23 +850,24 @@ void AbstractMouseController::tick()
             // DEBUG_LOG: AdvancedPID 内部输出值（每20帧）
             static int s_advLog = 0;
             if (s_advLog++ % 20 == 0) {
-                obs_log(LOG_INFO, "[%s] AdvancedPID: err=(%.3f,%.3f) P=(%.3f,%.3f) I=(%.3f,%.3f)(gain=%.3f/%.3f) D=(%.3f,%.3f) raw=(%.3f,%.3f) kf=(%.3f,%.3f)",
+                obs_log(LOG_INFO, "[%s] AdvancedPID: GAIN pMin=%.3f pMax=%.3f pSlope=%.2f kd=%.3f ki=%.3f | OUT err=(%.3f,%.3f) P=(%.3f,%.3f) I=(%.3f,%.3f)(gain=%.3f/%.3f) D=(%.3f,%.3f) raw=(%.3f,%.3f) kf=(%.3f,%.3f) move=(%.1f,%.1f)",
                         getLogPrefix(),
-                        errorX, errorY,
-                        pX * errorX, pY * errorY,
+                        config.pidPMin, config.pidPMax, config.pidPSlope, config.pidD, config.pidI,
+                        advErrorX, advErrorY,
+                        pX * advErrorX, pY * advErrorY,
                         iX, iY, integralGainX, integralGainY,
-                        dX, dY, rawOutX, rawOutY, filteredX, filteredY);
+                        dX, dY, rawOutX, rawOutY, filteredX, filteredY, moveX, moveY);
             }
 
-            pidPreviousErrorX = errorX;
-            pidPreviousErrorY = errorY;
+            pidPreviousErrorX = advErrorX;
+            pidPreviousErrorY = advErrorY;
             lastOutputX = moveX;
             lastOutputY = moveY;
 
             if (pidDataCallback_) {
                 PidDebugData data;
-                data.errorX = errorX;
-                data.errorY = errorY;
+                data.errorX = advErrorX;
+                data.errorY = advErrorY;
                 data.outputX = moveX;
                 data.outputY = moveY;
                 data.targetX = targetPixelX;
@@ -787,7 +876,7 @@ void AbstractMouseController::tick()
                 data.targetVelocityY = targetVelocityY;
                 data.currentKp = pX;
                 data.currentKi = config.pidI * integralGainX;
-                data.currentKd = dX / (std::abs(errorX) > 0.001f ? errorX : 1.0f);
+                data.currentKd = dX / (std::abs(advErrorX) > 0.001f ? advErrorX : 1.0f);
                 data.algorithmType = 0;
                 data.isFiring = isFiring;
                 pidDataCallback_(data);
@@ -795,53 +884,56 @@ void AbstractMouseController::tick()
             break;
         }
 
-        case AlgorithmType::ExternalPID: {
-            // 专业PID（mpid逆向重构版：4路滤波+atan2软限幅+变积分模式）
-            if (lastAppliedAlgorithm_ != AlgorithmType::ExternalPID) {
-                externalPidInitialized_ = false;
-                lastAppliedAlgorithm_ = AlgorithmType::ExternalPID;
+        case AlgorithmType::AiModPID: {
+            // AiMod PID（双卡尔曼 + atan2 限幅 + kp/ki 积分自适应）
+            // 参数复用 external_* 字段, 与 AiMod 原版 KpX/KiX/KdX/PredictX/RateX 一一对应
+            if (lastAppliedAlgorithm_ != AlgorithmType::AiModPID) {
+                obs_log(LOG_INFO, "[%s] ALGO_SWITCH: → AiModPID resetPidState", getLogPrefix());
+                resetPidState();
+                aimodPidX_.reset();
+                aimodPidY_.reset();
+                lastAppliedAlgorithm_ = AlgorithmType::AiModPID;
             }
-            if (!externalPidInitialized_) {
-                externalPidX.configure(config.externalKpX, config.externalKiX, config.externalKdX);
-                externalPidY.configure(config.externalKpY, config.externalKiY, config.externalKdY);
-                externalPidX.update_params(config.externalKpX, config.externalKiX, config.externalKdX,
-                                           config.externalPredictX, config.externalRateX);
-                externalPidY.update_params(config.externalKpY, config.externalKiY, config.externalKdY,
-                                           config.externalPredictY, config.externalRateY);
-                externalPidX.set_base(static_cast<int>(config.externalKiMode),
-                                       config.externalKpLimit, 1000.0,
-                                       config.externalKdLimit, config.externalOutputLimit,
-                                       1.0, config.externalKiDeadband);
-                externalPidY.set_base(static_cast<int>(config.externalKiMode),
-                                       config.externalKpLimit, 1000.0,
-                                       config.externalKdLimit, config.externalOutputLimit,
-                                       1.0, config.externalKiDeadband);
-                // KiRate 控制卡尔曼系数转换到 KF3.q：ki_rate->kf3_q
-                float kf3Q = std::max(0.001f, config.externalKiRate);
-                // 限制set_base已设kf3_q，因此直接手动覆盖
-                externalPidInitialized_ = true;
-                externalPidX.reset();
-                externalPidY.reset();
+            // 参数变化时重建(对齐独立版: externalPidParamsChanged_ || !aimodInitialized_)
+            if (externalPidParamsChanged_ || !aimodInitialized_) {
+                rebuildAiModPid();
             }
 
-            double ox = externalPidX.update(errorX);
-            double oy = externalPidY.update(errorY);
-            // 对误差符号反推 ki_rate 控制 kf3_q 影响外部库无法直接调用私有成员，但已在set_base中配置
-            moveX = static_cast<float>(ox);
-            moveY = static_cast<float>(oy);
-
-            static int s_extLog = 0;
-            if (s_extLog++ % 20 == 0) {
-                obs_log(LOG_INFO, "[%s] ExternalPID(mpid): err=(%.3f,%.3f) out=(%.4f,%.4f) init=%d mode=%d KpLim=%.2f KdLim=%.2f OutLim=%.2f",
-                        getLogPrefix(),
-                        errorX, errorY, moveX, moveY,
-                        externalPidInitialized_ ? 1 : 0,
-                        (int)config.externalKiMode,
-                        config.externalKpLimit, config.externalKdLimit, config.externalOutputLimit);
+            // Smith 预估器: 补偿控制回路延迟(推理+执行), 先补偿误差再进 AiMod PID
+            // ⚠ 用户明确要求: AiMod 只接 Smith, 不接 IMM/变分贝叶斯/导数预测器("保持其余原味")。
+            //   与独立版 YoloAim vendor/src/AbstractMouseController.cpp:839 的注释一致。
+            //   曾经误接 applyPredictorChain 导致手感与独立版偏离, 已回退。
+            float aimodErrorX = errorX;
+            float aimodErrorY = errorY;
+            if (config.smithPredictorEnabled) {
+                auto [smithCX, smithCY] = smithPredictor.correct(
+                    lastOutputX, lastOutputY, aimodErrorX, aimodErrorY, deltaTime);
+                aimodErrorX = smithCX;
+                aimodErrorY = smithCY;
             }
 
-            lastOutputX = moveX;
-            lastOutputY = moveY;
+            moveX = static_cast<float>(aimodPidX_.update(aimodErrorX));
+            moveY = static_cast<float>(aimodPidY_.update(aimodErrorY));
+
+            // DEBUG_LOG: AiMod 输出链路诊断 (每20帧)
+            // 关键: AiMod 的 P 项经 atan2 压缩后有天花板, 且最终输出还乘以
+            // kpIntegral(0~1 的自适应调制系数)。kpIntegral 增长极慢是
+            // "参数拉满但速度上不去" 的最可能原因, 故显式打印。
+            static int s_aimodLog = 0;
+            if (s_aimodLog++ % 20 == 0) {
+                obs_log(LOG_INFO,
+                    "[%s] AiMod: GAIN kpX=%.2f kdX=%.3f predictX=%.2f rateX=%.3f kiRate=%.4f "
+                    "kpLimit=%.0f kiLimit=%.0f outLimit=%.0f | STATE kpInt=%.4f kiInt=%.4f "
+                    "P=%.2f I=%.2f D=%.2f total=%.2f dErr=%.2f | OUT err=%.2f move=%.2f",
+                    getLogPrefix(),
+                    config.externalKpX, config.externalKdX, config.externalPredictX, config.externalRateX,
+                    config.externalKiRate, config.externalKpLimit, config.externalKiLimit,
+                    config.externalOutputLimit,
+                    aimodPidX_.kpIntegral, aimodPidX_.kiIntegral,
+                    aimodPidX_.dbgPterm, aimodPidX_.dbgIterm, aimodPidX_.dbgDterm,
+                    aimodPidX_.dbgTotal, aimodPidX_.dbgDError,
+                    aimodErrorX, moveX);
+            }
 
             if (pidDataCallback_) {
                 PidDebugData data;
@@ -856,262 +948,7 @@ void AbstractMouseController::tick()
                 data.currentKp = config.externalKpX;
                 data.currentKi = config.externalKiX;
                 data.currentKd = config.externalKdX;
-                data.algorithmType = 1;
-                data.isFiring = isFiring;
-                pidDataCallback_(data);
-            }
-            break;
-        }
-
-        case AlgorithmType::AimController: {
-            // aim 控制器（增量式PID+运动预测+柏林噪声+渐入+输出限幅）
-            if (lastAppliedAlgorithm_ != AlgorithmType::AimController) {
-                aimController_.reset();
-                lastAppliedAlgorithm_ = AlgorithmType::AimController;
-            }
-            double noiseAmp = config.aimNoiseEnabled ? config.aimNoiseAmplitude : 0.0;
-            aim::AimOutput out = aimController_.update(
-                errorX, errorY,
-                config.aimPredictionWeightX,
-                config.aimPredictionWeightY,
-                config.aimInitScale,
-                config.aimRampTime,
-                config.aimOutputMax,
-                noiseAmp);
-            moveX = static_cast<float>(out.move_x);
-            moveY = static_cast<float>(out.move_y);
-            static int s_aimLog = 0;
-            if (s_aimLog++ % 20 == 0) {
-                obs_log(LOG_INFO, "[%s] AimController(ChrisPID): err=(%.3f,%.3f) out=(%.4f,%.4f) ramp=%.3fs maxOut=%.2f noise=%.2f predW=(%.2f,%.2f)",
-                        getLogPrefix(),
-                        errorX, errorY, moveX, moveY,
-                        config.aimRampTime, config.aimOutputMax, noiseAmp,
-                        config.aimPredictionWeightX, config.aimPredictionWeightY);
-            }
-            lastOutputX = moveX;
-            lastOutputY = moveY;
-            if (pidDataCallback_) {
-                PidDebugData data;
-                data.errorX = errorX;
-                data.errorY = errorY;
-                data.outputX = moveX;
-                data.outputY = moveY;
-                data.targetX = targetPixelX;
-                data.targetY = targetPixelY;
-                data.targetVelocityX = targetVelocityX;
-                data.targetVelocityY = targetVelocityY;
-                data.currentKp = config.aimKp;
-                data.currentKi = config.aimKi;
-                data.currentKd = config.aimKd;
-                data.algorithmType = 2;
-                data.isFiring = isFiring;
-                pidDataCallback_(data);
-            }
-            break;
-        }
-
-        case AlgorithmType::SlewRate: {
-            // SlewRate（限速平滑趋近+阻尼制动+归一化误差
-            if (!slewRateInitialized_ || lastAppliedAlgorithm_ != AlgorithmType::SlewRate) {
-                slewRuntime_ = {};
-                slewRateInitialized_ = true;
-                lastAppliedAlgorithm_ = AlgorithmType::SlewRate;
-            }
-
-            slewrate::SlewControllerParameters params;
-            params.outputGain = config.slewRateOutputGain;
-            params.responseSmoothing = config.slewRateResponseSmoothing;
-            params.approachDamping = config.slewRateApproachDamping;
-            params.updateIntervalMs = config.slewRateUpdateIntervalMs;
-            params.normalizationScale = config.slewRateNormalizationScale;
-
-            float closeThreshold = config.deadZonePixels * 3.0f;
-            bool closeToTarget = distance < std::max(closeThreshold, 5.0f);
-            float elapsedMs = (deltaTime > 0.0f) ? deltaTime * 1000.0f : 16.67f;
-            slewrate::SlewAimOutput out = slewrate::updateControllerCore(
-                slewRuntime_, errorX, errorY, elapsedMs, params, true, closeToTarget);
-
-            moveX = out.dx;
-            moveY = out.dy;
-            static int s_slewLog = 0;
-            if (s_slewLog++ % 20 == 0) {
-                obs_log(LOG_INFO, "[%s] SlewRate: err=(%.3f,%.3f) out=(%.4f,%.4f) gain=%.4f smooth=%.5f damp=%.2f close=%d elapsed=%.1fms",
-                        getLogPrefix(),
-                        errorX, errorY, moveX, moveY,
-                        config.slewRateOutputGain, config.slewRateResponseSmoothing,
-                        config.slewRateApproachDamping, closeToTarget ? 1 : 0, elapsedMs);
-            }
-            lastOutputX = moveX;
-            lastOutputY = moveY;
-            if (pidDataCallback_) {
-                PidDebugData data;
-                data.errorX = errorX;
-                data.errorY = errorY;
-                data.outputX = moveX;
-                data.outputY = moveY;
-                data.targetX = targetPixelX;
-                data.targetY = targetPixelY;
-                data.targetVelocityX = targetVelocityX;
-                data.targetVelocityY = targetVelocityY;
-                data.currentKp = config.slewRateOutputGain;
-                data.currentKi = 0.0f;
-                data.currentKd = 0.0f;
-                data.algorithmType = 3;
-                data.isFiring = isFiring;
-                pidDataCallback_(data);
-            }
-            break;
-        }
-
-        case AlgorithmType::AdaptivePID:
-        default: {
-            // 自适应PID控制器（位置式PID+自适应积分增益+积分死区+双重抗饱和）
-            if (lastAppliedAlgorithm_ != AlgorithmType::AdaptivePID) {
-                adaptivePidX_.reset();
-                adaptivePidY_.reset();
-                lastAppliedAlgorithm_ = AlgorithmType::AdaptivePID;
-            }
-
-            float adaptiveErrorX = errorX;
-            float adaptiveErrorY = errorY;
-
-            // 诊断：预测/Smith 各级贡献量（定位"预测开着但没输出"问题）
-            float smithDx = 0.0f, smithDy = 0.0f;   // Smith 补偿量
-            float predAddX = 0.0f, predAddY = 0.0f; // 实际加入的预测增量
-            float predVelX = 0.0f, predVelY = 0.0f; // 滤波器速度估计
-            float predGated = 0.0f;                 // 1=门控关预测 0=预测生效
-
-            bool smithOn = false;
-            if (config.smithPredictorEnabled) {
-                auto [smithCX, smithCY] = smithPredictor.correct(
-                    lastOutputX, lastOutputY, adaptiveErrorX, adaptiveErrorY, deltaTime);
-                smithDx = smithCX - adaptiveErrorX;
-                smithDy = smithCY - adaptiveErrorY;
-                adaptiveErrorX = smithCX;
-                adaptiveErrorY = smithCY;
-                smithOn = true;
-            }
-
-            float predWX = config.predictionWeightX;
-            float predWY = config.predictionWeightY;
-            if (smithOn && (config.immFilterEnabled || config.useVbFilter)) {
-                predWX *= 0.5f;
-                predWY *= 0.5f;
-            }
-            // 目标丢失恢复期预测衰减：冻结期速度估计不可信（旧方向），渐进恢复
-            if (freezeRecoverFrames_ > 0) {
-                predWX *= 0.25f;
-                predWY *= 0.25f;
-                freezeRecoverFrames_--;
-            }
-
-            // 预测外推时间尺度：一帧控制周期。
-            // 注：曾用"检测年龄+执行延迟"外推(仿真验证)，速度估计噪声×h放大，
-            // 直线段 RMS 恶化(IMM 6.7→12.1)，且测量延迟被PID闭环天然吸收 → 回滚。
-            // 执行延迟(输出端)由 Smith 预估器补偿(delayTau含mouseLatencyMs)。
-            const float predHorizonSec = deltaTime;
-            const float maxPredPx = std::max(0.0f, config.maxPredictionPixels);
-
-            if (config.immFilterEnabled) {
-                immFilter.predict(deltaTime, previousMoveX, previousMoveY);
-                immFilter.update(errorX, errorY);
-                float immDeltaX = 0.0f, immDeltaY = 0.0f;
-                immFilter.getPrediction(predHorizonSec, immDeltaX, immDeltaY);
-                float estX = 0.0f, estY = 0.0f;
-                immFilter.getState(estX, estY, predVelX, predVelY);
-                if (maxPredPx > 0.0f) {
-                    immDeltaX = std::clamp(immDeltaX, -maxPredPx, maxPredPx);
-                    immDeltaY = std::clamp(immDeltaY, -maxPredPx, maxPredPx);
-                }
-                // 机动门控：真机动（位移+σ双阈值，排除检测框噪声跳）时速度估计不可信，关提前量
-                // 目标切换帧：预测状态属于旧目标，强制关
-                bool trackSwitched = (lockedTrackId != lastPredictionTrackId_);
-                lastPredictionTrackId_ = lockedTrackId;
-                if (!immFilter.maneuverDetected() && !trackSwitched) {
-                    predAddX = predWX * immDeltaX;
-                    predAddY = predWY * immDeltaY;
-                    adaptiveErrorX += predAddX;
-                    adaptiveErrorY += predAddY;
-                } else {
-                    predGated = 1.0f;
-                }
-            }
-            else if (config.useVbFilter) {
-                // 变分贝叶斯鲁棒滤波：R在线估计+野值抑制，语义同 IMM（只补提前量）
-                vbFilter.predict(deltaTime, previousMoveX, previousMoveY);
-                vbFilter.update(errorX, errorY);
-                float vbDeltaX = 0.0f, vbDeltaY = 0.0f;
-                vbFilter.getPrediction(predHorizonSec, vbDeltaX, vbDeltaY);
-                float estX = 0.0f, estY = 0.0f;
-                vbFilter.getState(estX, estY, predVelX, predVelY);
-                if (maxPredPx > 0.0f) {
-                    vbDeltaX = std::clamp(vbDeltaX, -maxPredPx, maxPredPx);
-                    vbDeltaY = std::clamp(vbDeltaY, -maxPredPx, maxPredPx);
-                }
-                // 机动门控同上
-                bool trackSwitched = (lockedTrackId != lastPredictionTrackId_);
-                lastPredictionTrackId_ = lockedTrackId;
-                if (!vbFilter.maneuverDetected() && !trackSwitched) {
-                    predAddX = predWX * vbDeltaX;
-                    predAddY = predWY * vbDeltaY;
-                    adaptiveErrorX += predAddX;
-                    adaptiveErrorY += predAddY;
-                } else {
-                    predGated = 1.0f;
-                }
-            }
-            else if (config.useDerivativePredictor) {
-                predictor.update(errorX, errorY, previousMoveX, previousMoveY, deltaTime);
-                float derivPredictedX = 0.0f, derivPredictedY = 0.0f;
-                predictor.predict(predHorizonSec, derivPredictedX, derivPredictedY);
-                if (maxPredPx > 0.0f) {
-                    derivPredictedX = std::clamp(derivPredictedX, -maxPredPx, maxPredPx);
-                    derivPredictedY = std::clamp(derivPredictedY, -maxPredPx, maxPredPx);
-                }
-                predAddX = predWX * derivPredictedX;
-                predAddY = predWY * derivPredictedY;
-                adaptiveErrorX += predAddX;
-                adaptiveErrorY += predAddY;
-            }
-
-            moveX = adaptivePidX_.update(adaptiveErrorX, deltaTime);
-            moveY = adaptivePidY_.update(adaptiveErrorY, deltaTime);
-
-            static int s_adaptLog = 0;
-            if (s_adaptLog++ % 20 == 0) {
-                obs_log(LOG_INFO, "[%s] AdaptivePID: rawErr=(%.3f,%.3f) adapErr=(%.3f,%.3f) out=(%.4f,%.4f) pid=(P:%.2f,%.2f I:%.2f,%.2f D:%.2f,%.2f) smith=%d smithΔ=(%.2f,%.2f) predΔ=(%.2f,%.2f) vel=(%.1f,%.1f) gate=%d imm=%d vb=%d derivPred=%d dt=%.4f K=(%.2f,%.2f,%.2f)",
-                        getLogPrefix(),
-                        errorX, errorY, adaptiveErrorX, adaptiveErrorY,
-                        moveX, moveY,
-                        adaptivePidX_.lastPOut_, adaptivePidY_.lastPOut_,
-                        adaptivePidX_.lastIOut_, adaptivePidY_.lastIOut_,
-                        adaptivePidX_.lastDOut_, adaptivePidY_.lastDOut_,
-                        smithOn ? 1 : 0,
-                        smithDx, smithDy,
-                        predAddX, predAddY,
-                        predVelX, predVelY,
-                        (int)predGated,
-                        config.immFilterEnabled ? 1 : 0,
-                        config.useVbFilter ? 1 : 0,
-                        config.useDerivativePredictor ? 1 : 0,
-                        deltaTime,
-                        config.adaptivePidKp, config.adaptivePidKi, config.adaptivePidKd);
-            }
-
-            if (pidDataCallback_) {
-                PidDebugData data;
-                data.errorX = errorX;
-                data.errorY = errorY;
-                data.outputX = moveX;
-                data.outputY = moveY;
-                data.targetX = targetPixelX;
-                data.targetY = targetPixelY;
-                data.targetVelocityX = targetVelocityX;
-                data.targetVelocityY = targetVelocityY;
-                data.currentKp = config.adaptivePidKp;
-                data.currentKi = config.adaptivePidKi;
-                data.currentKd = config.adaptivePidKd;
-                data.algorithmType = 8;
+                data.algorithmType = 3;  // 3=AiModPID
                 data.isFiring = isFiring;
                 pidDataCallback_(data);
             }
@@ -1119,8 +956,7 @@ void AbstractMouseController::tick()
             previousErrorX = errorX;
             previousErrorY = errorY;
             lastOutputX = moveX;
-            lastOutputY = moveY;
-            break;
+            lastOutputY = moveY;            break;
         }
     }
 
@@ -1237,6 +1073,40 @@ void AbstractMouseController::tick()
         finalMoveY *= timeFactor;
     }
 
+    // 人形轨迹整形(开环): 启用时 "PID 主轴全速 + 轨迹横向微弯"
+    // 设计: finalMove 保留 PID 原值(主轴速度与原版一致), 只叠加轨迹"垂直于目标方向"
+    // 的分量 → 有人形弯曲痕迹但不降速。早期实现用轨迹位移整体替换 finalMove,
+    // 结果被轨迹帧数限速(慢约 8 倍), 不可用。
+    if (config.enableHumanTrajectory) {
+        if (!humanTraj_.active()) {
+            // 生成新轨迹: 从0 走到当前误差终点(相对准星的开环人形路径)
+            humanTraj_.generate(0.0f, 0.0f, errorX, errorY);
+        }
+        float trajDx = 0.0f, trajDy = 0.0f;
+        // 每帧消费多步加速: 误差大走快点, 误差小走慢点(保持人形节奏)
+        int perFrame = 3;
+        const float errMag = std::hypot(errorX, errorY);
+        if (errMag > 200.0f) perFrame = 5;
+        else if (errMag < 40.0f) perFrame = 2;
+
+        if (humanTraj_.consumeN(perFrame, trajDx, trajDy) && errMag > 0.001f) {
+            // 误差方向单位向量(主轴)
+            const float invEMag = 1.0f / errMag;
+            const float ex = errorX * invEMag;
+            const float ey = errorY * invEMag;
+            // 轨迹位移在主轴上的投影
+            const float trajPar = trajDx * ex + trajDy * ey;
+            // 垂直分量 = 轨迹位移 - 主轴投影 (人形弯曲来源)
+            const float perpX = trajDx - trajPar * ex;
+            const float perpY = trajDy - trajPar * ey;
+            // 权重 0.3: 人形痕迹可见但不抖; 接近终点(errMag<20)线性衰减到0 避免末端晃
+            float lateralW = 0.3f;
+            if (errMag < 20.0f) lateralW *= errMag / 20.0f;
+            finalMoveX += perpX * lateralW;
+            finalMoveY += perpY * lateralW;
+        }
+    }
+
     // 压枪补偿：连续速率 (strength/speed 视为像素/秒)，只乘一次 dt
     // 必须在 timeFactor 之后加入，避免低 FPS 时 recoil 被双重放大
     if (config.autoRecoilControlEnabled && firing) {
@@ -1302,6 +1172,123 @@ void AbstractMouseController::tick()
     moveMouse(sendDx, sendDy);
 }
 
+// ============ 共用前置滤波链 (Smith / IMM / 变分贝叶斯 / 导数预测) ============
+// 独立于 PID 算法: 高级PID 与 AiModPID 都用它给误差做预测补偿。
+// 顺序: Smith(延迟补偿) -> IMM | VB | 导数(取其一, 补提前量) -> 机动/切目标门控
+void AbstractMouseController::applyPredictorChain(
+    float inErrorX, float inErrorY,
+    float& outErrorX, float& outErrorY,
+    float& smithDx, float& smithDy,
+    float& predAddX, float& predAddY,
+    float& predVelX, float& predVelY,
+    float& predGated, bool& smithOn)
+{
+    outErrorX = inErrorX;
+    outErrorY = inErrorY;
+
+    // 诊断：预测/Smith 各级贡献量（定位"预测开着但没输出"问题）
+    smithDx = 0.0f; smithDy = 0.0f;   // Smith 补偿量
+    predAddX = 0.0f; predAddY = 0.0f; // 实际加入的预测增量
+    predVelX = 0.0f; predVelY = 0.0f; // 滤波器速度估计
+    predGated = 0.0f;                 // 1=门控关预测 0=预测生效
+    smithOn = false;
+        if (config.smithPredictorEnabled) {
+            auto [smithCX, smithCY] = smithPredictor.correct(
+                lastOutputX, lastOutputY, outErrorX, outErrorY, deltaTime);
+            smithDx = smithCX - outErrorX;
+            smithDy = smithCY - outErrorY;
+            outErrorX = smithCX;
+            outErrorY = smithCY;
+            smithOn = true;
+        }
+
+        float predWX = config.predictionWeightX;
+        float predWY = config.predictionWeightY;
+        if (smithOn && (config.immFilterEnabled || config.useVbFilter)) {
+            predWX *= 0.5f;
+            predWY *= 0.5f;
+        }
+        // 目标丢失恢复期预测衰减：冻结期速度估计不可信（旧方向），渐进恢复
+        if (freezeRecoverFrames_ > 0) {
+            predWX *= 0.25f;
+            predWY *= 0.25f;
+            freezeRecoverFrames_--;
+        }
+
+        // 预测外推时间尺度：一帧控制周期。
+        // 注：曾用"检测年龄+执行延迟"外推(仿真验证)，速度估计噪声×h放大，
+        // 直线段 RMS 恶化(IMM 6.7→12.1)，且测量延迟被PID闭环天然吸收 → 回滚。
+        // 执行延迟(输出端)由 Smith 预估器补偿(delayTau含mouseLatencyMs)。
+        const float predHorizonSec = deltaTime;
+        const float maxPredPx = std::max(0.0f, config.maxPredictionPixels);
+
+        if (config.immFilterEnabled) {
+            immFilter.predict(deltaTime, previousMoveX, previousMoveY);
+            immFilter.update(inErrorX, inErrorY);
+            float immDeltaX = 0.0f, immDeltaY = 0.0f;
+            immFilter.getPrediction(predHorizonSec, immDeltaX, immDeltaY);
+            float estX = 0.0f, estY = 0.0f;
+            immFilter.getState(estX, estY, predVelX, predVelY);
+            if (maxPredPx > 0.0f) {
+                immDeltaX = std::clamp(immDeltaX, -maxPredPx, maxPredPx);
+                immDeltaY = std::clamp(immDeltaY, -maxPredPx, maxPredPx);
+            }
+            // 机动门控：真机动（位移+σ双阈值，排除检测框噪声跳）时速度估计不可信，关提前量
+            // 目标切换帧：预测状态属于旧目标，强制关
+            bool trackSwitched = (lockedTrackId != lastPredictionTrackId_);
+            lastPredictionTrackId_ = lockedTrackId;
+            if (!immFilter.maneuverDetected() && !trackSwitched) {
+                predAddX = predWX * immDeltaX;
+                predAddY = predWY * immDeltaY;
+                outErrorX += predAddX;
+                outErrorY += predAddY;
+            } else {
+                predGated = 1.0f;
+            }
+        }
+        else if (config.useVbFilter) {
+            // 变分贝叶斯鲁棒滤波：R在线估计+野值抑制，语义同 IMM（只补提前量）
+            vbFilter.predict(deltaTime, previousMoveX, previousMoveY);
+            vbFilter.update(inErrorX, inErrorY);
+            float vbDeltaX = 0.0f, vbDeltaY = 0.0f;
+            vbFilter.getPrediction(predHorizonSec, vbDeltaX, vbDeltaY);
+            float estX = 0.0f, estY = 0.0f;
+            vbFilter.getState(estX, estY, predVelX, predVelY);
+            if (maxPredPx > 0.0f) {
+                vbDeltaX = std::clamp(vbDeltaX, -maxPredPx, maxPredPx);
+                vbDeltaY = std::clamp(vbDeltaY, -maxPredPx, maxPredPx);
+            }
+            // 机动门控同上
+            bool trackSwitched = (lockedTrackId != lastPredictionTrackId_);
+            lastPredictionTrackId_ = lockedTrackId;
+            if (!vbFilter.maneuverDetected() && !trackSwitched) {
+                predAddX = predWX * vbDeltaX;
+                predAddY = predWY * vbDeltaY;
+                outErrorX += predAddX;
+                outErrorY += predAddY;
+            } else {
+                predGated = 1.0f;
+            }
+        }
+        else if (config.useDerivativePredictor) {
+            predictor.update(inErrorX, inErrorY, previousMoveX, previousMoveY, deltaTime);
+            float derivPredictedX = 0.0f, derivPredictedY = 0.0f;
+            predictor.predict(predHorizonSec, derivPredictedX, derivPredictedY);
+            if (maxPredPx > 0.0f) {
+                derivPredictedX = std::clamp(derivPredictedX, -maxPredPx, maxPredPx);
+                derivPredictedY = std::clamp(derivPredictedY, -maxPredPx, maxPredPx);
+            }
+            predAddX = predWX * derivPredictedX;
+            predAddY = predWY * derivPredictedY;
+            outErrorX += predAddX;
+            outErrorY += predAddY;
+    }
+    // 兜底: 三个预测器都关闭时, outError保持传入值(开头已赋值),
+    // 此处显式重申避免编译器认为可能未初始化。
+    if (!std::isfinite(outErrorX)) outErrorX = inErrorX;
+    if (!std::isfinite(outErrorY)) outErrorY = inErrorY;
+}
+
 Detection* AbstractMouseController::selectTarget()
 {
     if (currentDetections.empty()) {
@@ -1351,7 +1338,18 @@ Detection* AbstractMouseController::selectTarget()
         float distance = std::sqrt(distSq);
         float distanceScore = 1.0f / (1.0f + distance * 0.01f);
         float confidenceScore = det.confidence;
-        float score = 0.6f * distanceScore + 0.4f * confidenceScore;
+        // 类别优先级: targetClassPriority[classId] = 倍数(缺省 1.0)
+        float classScore = 1.0f;
+        if (config.targetScoreWeightClass > 0.0f &&
+            !config.targetClassPriority.empty() &&
+            det.classId >= 0 &&
+            det.classId < static_cast<int>(config.targetClassPriority.size())) {
+            classScore = config.targetClassPriority[det.classId];
+        }
+        // 三权重可配置(默认沿用原 0.6/0.4 硬编码, 类别权重 0.3 与 YoloAim 对齐)
+        float score = config.targetScoreWeightDist * distanceScore +
+                      config.targetScoreWeightConf * confidenceScore +
+                      config.targetScoreWeightClass * classScore;
         // 锁粘性：当前锁 ID 加分，减少边界抖动切目标（Bar-Shalom 跟踪连续性思想）
         if (det.trackId == lockedTrackId && lockedTrackId >= 0) {
             score += 0.15f;
@@ -1508,11 +1506,24 @@ Detection* AbstractMouseController::selectTarget()
 
 float AbstractMouseController::calculateDynamicP(float distance)
 {
+    // 动态P增益: 近距离误差小 → 需要高增益(快速收敛, 精度优先)
+    //            远距离误差大 → 用低增益(避免过冲振荡, 稳定优先)
+    //
+    // 语义(按 UI 标签):
+    //   pMax = 近距离使用的 P (distance→0 时的值)
+    //   pMin = 远距离使用的 P (distance→fovRadius 时的值)
+    // 注意: 旧实现用 pow(n, slope) 且 pMin/pMax 语义相反(远距离反而用大增益),
+    //       与直觉不符; 现改为 far = 1-n 并交换两端语义。
     float normalizedDistance = distance / static_cast<float>(config.fovRadiusPixels);
     normalizedDistance = std::max(0.0f, std::min(1.0f, normalizedDistance));
-    float distancePower = std::pow(normalizedDistance, config.pidPSlope);
-    float p = config.pidPMin + (config.pidPMax - config.pidPMin) * distancePower;
-    return std::max(config.pidPMin, std::min(config.pidPMax, p));
+    // 注: 变量名不能叫 far —— MSVC 视其为旧内存模型关键字, 会报 C2513/C2059。
+    const float farFactor = 1.0f - normalizedDistance;   // 近=0, 远=1
+    const float distancePower = std::pow(farFactor, std::max(0.01f, config.pidPSlope));
+    const float p = config.pidPMax + (config.pidPMin - config.pidPMax) * distancePower;
+    // 容差: pMax 可能被用户设得比 pMin 小, 此时钳到 [min, max] 区间
+    const float lo = std::min(config.pidPMin, config.pidPMax);
+    const float hi = std::max(config.pidPMin, config.pidPMax);
+    return std::max(lo, std::min(hi, p));
 }
 
 float AbstractMouseController::calculateAdaptiveD(float distance, float deltaError, float error, float& adaptiveFactor)
@@ -1556,6 +1567,7 @@ float AbstractMouseController::getCurrentPGain()
     
     return currentScale;
 }
+
 
 void AbstractMouseController::resetPidState()
 {

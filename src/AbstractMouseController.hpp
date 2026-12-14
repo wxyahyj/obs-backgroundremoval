@@ -14,7 +14,6 @@
 #include "MouseControllerInterface.hpp"
 #include "DerivativePredictor.hpp"
 #include "SmithPredictor.hpp"
-#include "SlewRateController.hpp"
 #include "AdaptivePIDController.hpp"
 #include "IMMFilter.hpp"
 #include "VariationalBayesFilter.hpp"
@@ -22,7 +21,8 @@
 #include "curve.hpp"
 #include "mpid.hpp"
 #include "utils/GhostTracker.hpp"
-#include "aim_controller.hpp"
+#include "AiModPidController.hpp"
+#include "HumanTrajectoryGenerator.hpp"
 
 // 切换到逆向重构的 PidController（来自 mpid.hpp 的 mist::reconstructed 命名空间）
 using mist::reconstructed::PidController;
@@ -150,16 +150,21 @@ protected:
     PidController externalPidY;  // 外部PID Y轴控制器
     bool externalPidInitialized_; // 外部PID是否已初始化
 
-    // aim 控制器（增量式PID+运动预测+柏林噪声，完整版）
-    aim::AimController aimController_;
-
-    // SlewRate控制器（限速平滑趋近）
-    slewrate::SlewControllerRuntime slewRuntime_;
-    bool slewRateInitialized_ = false;
-
     // 自适应PID控制器（位置式+自适应积分增益）
     AdaptivePIDController adaptivePidX_;
     AdaptivePIDController adaptivePidY_;
+
+    // AiMod PID（双卡尔曼+atan2限幅+kp/ki积分自适应）
+    ya::AiModPidController aimodPidX_;
+    ya::AiModPidController aimodPidY_;
+    bool aimodInitialized_ = false;
+    // AiMod/外部PID 参数变化标记(对齐独立版)。tick 里靠它触发重建,
+    // 因为 tick 在 shouldAim==false 时提前 return, 不能只靠 aimodInitialized_。
+    bool externalPidParamsChanged_ = false;
+
+    // 开环人形轨迹生成器（输出整形层）
+    ya::HumanTrajectoryGenerator humanTraj_;
+    bool humanTrajModelLoaded_ = false;
 
     AlgorithmType lastAppliedAlgorithm_ = AlgorithmType::AdvancedPID;  // 上次应用的算法类型，用于检测算法切换
 
@@ -224,7 +229,7 @@ protected:
     std::chrono::steady_clock::time_point lastDetectionsUpdate_ = std::chrono::steady_clock::now();
 
 
-    // 子像素累积器：SendInput 需要整数 mickey，但 PID/SlewRate 等输出常为 <1px 浮点数；
+    // 子像素累积器：SendInput 需要整数 mickey，但 PID 等输出常为 <1px 浮点数；
     // 游戏 Raw Input 下小数被 static_cast<int> 截断为 0 → 视觉上"不动"。此处累积余数凑够 1 再发。
     float subpixelAccumX_ = 0.0f;
     float subpixelAccumY_ = 0.0f;
@@ -241,17 +246,26 @@ protected:
     // 神经网络轨迹初始化
     void initializeNeuralPathIfNeeded();
     
-    float calculateDynamicP(float distance);
-    float calculateAdaptiveD(float distance, float deltaError, float error, float& adaptiveFactor);
     Detection* selectTarget();
     POINT convertToScreenCoordinates(const Detection& det);
+    // 共用前置滤波链: Smith 延迟补偿 + IMM/变分贝叶斯/导数 预测补偿
+    // 高级PID 与 AiModPID 共用; 内部按 config 开关决定启用哪些
+    void applyPredictorChain(float inErrorX, float inErrorY,
+                             float& outErrorX, float& outErrorY,
+                             float& smithDx, float& smithDy,
+                             float& predAddX, float& predAddY,
+                             float& predVelX, float& predVelY,
+                             float& predGated, bool& smithOn);
+
+    float calculateDynamicP(float distance);
+    float calculateAdaptiveD(float distance, float deltaError, float error, float& adaptiveFactor);
+    float getCurrentPGain();
     void resetPidState();
     void resetMotionState();
     void performAutoClick();
     void releaseAutoTrigger();
     int getRandomDelay();
     int getRandomDuration();
-    float getCurrentPGain();
     
     virtual const char* getLogPrefix() const;
 
@@ -264,6 +278,9 @@ public:
     void setDetections(const std::vector<Detection>& detections) override;
     void setDetectionsWithFrameSize(const std::vector<Detection>& detections, int frameWidth, int frameHeight, int cropX, int cropY) override;
     void setDetectionsWithFrameSize(std::vector<Detection>&& detections, int frameWidth, int frameHeight, int cropX, int cropY) override;
+
+    // AiMod PID 参数重建（init + setBase）。参数变化或首次进入 AiModPID 分支时调用。
+    void rebuildAiModPid();
     void tick() override;
     void setCurrentWeapon(const std::string& weaponName) override;
     std::string getCurrentWeapon() const override;
