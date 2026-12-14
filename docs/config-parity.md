@@ -6,17 +6,7 @@
 | 键 | OBS→Store | OBS→WebUI |
 |---|---|---|
 | advanced_group | - | - |
-| aim_controller_group | - | - |
-| aim_init_scale | ✓ | ✓ |
-| aim_kd | ✓ | ✓ |
-| aim_ki | ✓ | ✓ |
-| aim_kp | ✓ | ✓ |
-| aim_noise_amplitude | ✓ | ✓ |
-| aim_noise_enabled | ✓ | ✓ |
-| aim_output_max | ✓ | ✓ |
-| aim_prediction_weight_x | ✓ | ✓ |
-| aim_prediction_weight_y | ✓ | ✓ |
-| aim_ramp_time | ✓ | ✓ |
+| algorithm_type_global | ✓ | ✓ |
 | algorithm_type_global | ✓ | ✓ |
 | avg_inference_time | - | - |
 | bbox_color | - | - |

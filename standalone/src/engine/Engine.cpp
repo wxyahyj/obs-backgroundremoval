@@ -80,6 +80,9 @@ bool Engine::open_capture()
     const CaptureBackend backend = FrameSource::parse_backend(c.backend);
 
     auto try_open = [&](CaptureBackend b) -> bool {
+        // NDI: 尺寸由远端源决定, 不走 region/center 裁剪逻辑
+        if (b == CaptureBackend::Ndi)
+            return capture_->open_ndi(c.ndi_source);
         if (c.mode == "region")
             return capture_->open_region(b, c.region_x, c.region_y, c.region_width,
                                          c.region_height);
@@ -136,7 +139,7 @@ void Engine::apply_aim_settings()
         a = cfg_.aim;
     }
     // 收敛:固定使用自适应PID(旧配置/导入值可能仍是 AdvancedPID 等)
-    a.algorithm = AlgorithmType::AdaptivePID;
+    a.algorithm = AlgorithmType::AdvancedPID;
     if (aim_) {
         aim_->set_settings(aim_settings_from_config(a));
         aim_->ensure_controller();
@@ -390,7 +393,9 @@ void Engine::capture_loop()
             }
             const CaptureBackend backend = FrameSource::parse_backend(c.backend);
             bool ok = false;
-            if (c.mode == "region") {
+            if (backend == CaptureBackend::Ndi) {
+                ok = next->open_ndi(c.ndi_source);
+            } else if (c.mode == "region") {
                 ok = next->open_region(backend, c.region_x, c.region_y, c.region_width,
                                        c.region_height);
             } else if (c.mode == "full") {

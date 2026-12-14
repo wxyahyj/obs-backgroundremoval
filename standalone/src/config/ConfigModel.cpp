@@ -43,6 +43,7 @@ nlohmann::json capture_to_json(const CaptureSection& s)
     W(backend); W(mode); W(use_region);
     W(region_x); W(region_y); W(region_width); W(region_height);
     W(width); W(height); W(max_fps);
+    W(ndi_source);
     return j;
 }
 
@@ -52,6 +53,7 @@ bool capture_from_json(CaptureSection& s, const nlohmann::json& j)
     R(backend); R(mode); R(use_region);
     R(region_x); R(region_y); R(region_width); R(region_height);
     R(width); R(height); R(max_fps);
+    R(ndi_source);
     return true;
 }
 
@@ -204,12 +206,6 @@ nlohmann::json slot_to_json(const AimSlot& s, int index)
         {"oneEuroMinCutoff", v.oneEuroMinCutoff},
         {"oneEuroBeta", v.oneEuroBeta},
         {"oneEuroDCutoff", v.oneEuroDCutoff},
-        {"slewRateEnabled", v.slewRateEnabled},
-        {"slewRateOutputGain", v.slewRateOutputGain},
-        {"slewRateResponseSmoothing", v.slewRateResponseSmoothing},
-        {"slewRateApproachDamping", v.slewRateApproachDamping},
-        {"slewRateUpdateIntervalMs", v.slewRateUpdateIntervalMs},
-        {"slewRateNormalizationScale", v.slewRateNormalizationScale},
         {"adaptivePidKp", v.adaptivePidKp},
         {"adaptivePidKi", v.adaptivePidKi},
         {"adaptivePidKd", v.adaptivePidKd},
@@ -249,9 +245,6 @@ nlohmann::json slot_to_json(const AimSlot& s, int index)
         {"externalOutputLimit", v.externalOutputLimit},
         {"externalKiRate", v.externalKiRate},
         {"externalKiDeadband", v.externalKiDeadband},
-        {"aimKp", v.aimKp},
-        {"aimKi", v.aimKi},
-        {"aimKd", v.aimKd},
     };
     return j;
 }
@@ -303,8 +296,6 @@ bool slot_from_json(AimSlot& s, const nlohmann::json& j, int index)
     MR(immFilterEnabled); MR(immProcessNoisePos); MR(immProcessNoiseVel); MR(immProcessNoiseAcc);
     MR(immProcessNoiseTurn); MR(immMeasurementNoiseX); MR(immMeasurementNoiseY); MR(immActiveModels);
     MR(useOneEuroFilter); MR(oneEuroMinCutoff); MR(oneEuroBeta); MR(oneEuroDCutoff);
-    MR(slewRateEnabled); MR(slewRateOutputGain); MR(slewRateResponseSmoothing);
-    MR(slewRateApproachDamping); MR(slewRateUpdateIntervalMs); MR(slewRateNormalizationScale);
     MR(adaptivePidKp); MR(adaptivePidKi); MR(adaptivePidKd); MR(adaptivePidDeadZone);
     MR(adaptivePidIntegralLimit); MR(adaptivePidIntegralDeadzone);
     MR(adaptivePidIntegralGainThreshold); MR(adaptivePidIntegralGainRate);
@@ -319,7 +310,6 @@ bool slot_from_json(AimSlot& s, const nlohmann::json& j, int index)
     MR(externalPredictX); MR(externalPredictY); MR(externalRateX); MR(externalRateY);
     MR(externalKiMode); MR(externalKpLimit); MR(externalKiLimit); MR(externalKdLimit);
     MR(externalOutputLimit); MR(externalKiRate); MR(externalKiDeadband);
-    MR(aimKp); MR(aimKi); MR(aimKd);
 #undef MR
     return true;
 }
@@ -341,10 +331,6 @@ nlohmann::json aim_to_json(const AimSection& s)
     W(external_rate_x); W(external_rate_y);
     W(external_ki_mode); W(external_kp_limit); W(external_ki_limit); W(external_kd_limit);
     W(external_output_limit); W(external_ki_rate); W(external_ki_deadband);
-    W(aim_kp); W(aim_ki); W(aim_kd);
-    W(aim_noise_enabled); W(aim_noise_amplitude);
-    W(aim_prediction_weight_x); W(aim_prediction_weight_y);
-    W(aim_ramp_time); W(aim_init_scale); W(aim_output_max);
     W(enable_neural_path); W(neural_path_points); W(neural_mouse_step_size);
     W(neural_target_radius); W(neural_consume_per_frame); W(enable_neural_path_debug);
     W(crosshair_enabled); W(aim_origin_x); W(aim_origin_y);
@@ -384,10 +370,6 @@ bool aim_from_json(AimSection& s, const nlohmann::json& j)
     R(external_rate_x); R(external_rate_y);
     R(external_ki_mode); R(external_kp_limit); R(external_ki_limit); R(external_kd_limit);
     R(external_output_limit); R(external_ki_rate); R(external_ki_deadband);
-    R(aim_kp); R(aim_ki); R(aim_kd);
-    R(aim_noise_enabled); R(aim_noise_amplitude);
-    R(aim_prediction_weight_x); R(aim_prediction_weight_y);
-    R(aim_ramp_time); R(aim_init_scale); R(aim_output_max);
     R(enable_neural_path); R(neural_path_points); R(neural_mouse_step_size);
     R(neural_target_radius); R(neural_consume_per_frame); R(enable_neural_path_debug);
     R(crosshair_enabled); R(aim_origin_x); R(aim_origin_y);

@@ -103,7 +103,7 @@ window.OBS_HELP = {
   prediction_weight_x: "导数预测器在 X 轴的融合权重，值越大预测效果越强",
   prediction_weight_y: "导数预测器在 Y 轴的融合权重，值越大预测效果越强",
   max_prediction_time: "最大预测时间（秒）",
-  algorithm_type_global: "全局算法类型：Advanced / ExternalPID / AimController / SlewRate / Adaptive",
+  algorithm_type_global: "全局算法类型：Advanced / ExternalPID / Adaptive",
   aim_enabled: "总开关：是否启用瞄准栈",
   crosshair_enabled: "启用准星检测，用画面准星位置作为瞄准原点",
   capture_backend: "截图后端：DXGI Desktop Duplication / WGC / GDI",

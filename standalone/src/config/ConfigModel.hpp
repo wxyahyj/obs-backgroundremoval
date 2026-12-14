@@ -17,7 +17,8 @@ namespace config {
 
 // ---- 截图节 ----
 struct CaptureSection {
-    std::string backend = "dxgi";      // dxgi | wgc | gdi
+    std::string backend = "dxgi";      // dxgi | wgc | gdi | ndi
+    std::string ndi_source;            // backend=="ndi": 远端源名(空=自动连第一个)
     std::string mode = "center";       // center=屏幕中心裁剪 | region=固定区域 | full=全屏
     bool use_region = true;
     int region_x = 0;
@@ -85,7 +86,7 @@ struct AimSlot {
 struct AimSection {
     bool enabled = true;
     int config_select = 0;             // UI 选中槽;运行时由热键/持续切换
-    AlgorithmType algorithm = AlgorithmType::AdaptivePID; // 收敛:仅自适应PID
+    AlgorithmType algorithm = AlgorithmType::AdvancedPID; // 收敛:仅高级PID / AiModPID
 
     // FOV
     int fov_radius = 120;

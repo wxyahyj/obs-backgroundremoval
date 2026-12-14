@@ -272,7 +272,7 @@ bool FullAimBridge::test_controller(ControllerType type, const std::string &makc
 		cfg.enableMouseControl = true;
 		cfg.continuousAimEnabled = true; // 绕过热键
 		cfg.controllerType = type;
-		cfg.algorithmType = AlgorithmType::ExternalPID;
+		cfg.algorithmType = AlgorithmType::AiModPID;   // 旧 ExternalPID 语义 = AiMod
 		cfg.maxPixelMove = 8.f;
 		c->updateConfig(cfg);
 		Detection d;
@@ -323,17 +323,13 @@ const char *FullAimBridge::controller_name(ControllerType t)
 
 const char *FullAimBridge::algorithm_name(AlgorithmType a)
 {
+	// 枚举已精简为 AdvancedPID / AiModPID 两项。
+	// (旧 ExternalPID 的实现已并入 AiModPID; 旧 AdaptivePID 已移除)
 	switch (a) {
 	case AlgorithmType::AdvancedPID:
 		return "AdvancedPID";
-	case AlgorithmType::ExternalPID:
-		return "ExternalPID";
-	case AlgorithmType::AimController:
-		return "AimController";
-	case AlgorithmType::SlewRate:
-		return "SlewRate";
-	case AlgorithmType::AdaptivePID:
-		return "AdaptivePID";
+	case AlgorithmType::AiModPID:
+		return "AiModPID";
 	default:
 		return "Unknown";
 	}
@@ -367,9 +363,12 @@ ControllerType FullAimBridge::parse_controller_int(int v)
 
 AlgorithmType FullAimBridge::parse_algorithm(int v)
 {
-	if (v < 0 || v > 4)
-		return AlgorithmType::AdvancedPID;
-	return static_cast<AlgorithmType>(v);
+	// 枚举已精简为 0=AdvancedPID, 1=AiModPID。
+	// 旧配置: 0=Advanced, 1=External(语义同 AiMod), 2=Adaptive(已移除), 3+=已删除算法。
+	// → 1 保留为 AiModPID, 其余一律收敛到 AdvancedPID。
+	if (v == 1)
+		return AlgorithmType::AiModPID;
+	return AlgorithmType::AdvancedPID;
 }
 
 } // namespace ya

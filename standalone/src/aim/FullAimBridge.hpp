@@ -58,13 +58,6 @@ struct FullAimSettings {
 	float external_kp_limit = 9900.f, external_ki_limit = 9900.f, external_kd_limit = 9900.f;
 	float external_output_limit = 0.f, external_ki_rate = 0.05f, external_ki_deadband = 0.5f;
 
-	// Aim controller (global)
-	float aim_kp = 0.6f, aim_ki = 0.01f, aim_kd = 0.007f;
-	bool aim_noise_enabled = false;
-	float aim_noise_amplitude = 2.f;
-	float aim_prediction_weight_x = 0.3f, aim_prediction_weight_y = 0.1f;
-	float aim_ramp_time = 0.3f, aim_init_scale = 0.6f, aim_output_max = 128.f;
-
 	// Neural path (OBS global flags copied into each slot on apply)
 	bool enable_neural_path = false;
 	int neural_path_points = 25;
@@ -157,17 +150,6 @@ struct FullAimSettings {
 		cfg.externalOutputLimit = external_output_limit;
 		cfg.externalKiRate = external_ki_rate;
 		cfg.externalKiDeadband = external_ki_deadband;
-
-		cfg.aimKp = aim_kp;
-		cfg.aimKi = aim_ki;
-		cfg.aimKd = aim_kd;
-		cfg.aimNoiseEnabled = aim_noise_enabled;
-		cfg.aimNoiseAmplitude = aim_noise_amplitude;
-		cfg.aimPredictionWeightX = aim_prediction_weight_x;
-		cfg.aimPredictionWeightY = aim_prediction_weight_y;
-		cfg.aimRampTime = aim_ramp_time;
-		cfg.aimInitScale = aim_init_scale;
-		cfg.aimOutputMax = aim_output_max;
 
 		cfg.enableNeuralPath = enable_neural_path;
 		cfg.neuralPathPoints = neural_path_points;

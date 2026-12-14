@@ -11,6 +11,7 @@ enum class CaptureBackend {
     Gdi = 0,
     Dxgi = 1,
     Wgc = 2,
+    Ndi = 3,   // 双机作战: 网络收 NDI 画面 (替代本地抓屏)
 };
 
 struct FramePacket {
@@ -37,6 +38,12 @@ public:
 
     bool open_center(CaptureBackend backend, int width, int height);
     bool open_region(CaptureBackend backend, int x, int y, int width, int height);
+
+    /**
+     * NDI 后端专用入口(NDI 尺寸由远端源决定, 不受 width/height 控制)。
+     * @param source_name 源名; 留空自动连第一个发现的源
+     */
+    bool open_ndi(const std::string& source_name);
     bool set_window(void* hwnd);
     bool set_region(int x, int y, int width, int height);
 

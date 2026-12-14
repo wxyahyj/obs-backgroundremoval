@@ -192,12 +192,6 @@ json profile_to_json(const AimProfile &p, int i)
 	o["smith_model_gain"] = m.smithModelGain;
 	o["smith_model_tau"] = m.smithModelTau;
 	o["smith_auto_tau"] = m.smithAutoTau;
-	o["slew_rate_group"] = m.slewRateEnabled;
-	o["slew_rate_output_gain"] = m.slewRateOutputGain;
-	o["slew_rate_response_smoothing"] = m.slewRateResponseSmoothing;
-	o["slew_rate_approach_damping"] = m.slewRateApproachDamping;
-	o["slew_rate_update_interval_ms"] = m.slewRateUpdateIntervalMs;
-	o["slew_rate_normalization_scale"] = m.slewRateNormalizationScale;
 	o["adaptive_pid_kp"] = m.adaptivePidKp;
 	o["adaptive_pid_ki"] = m.adaptivePidKi;
 	o["adaptive_pid_kd"] = m.adaptivePidKd;
@@ -317,13 +311,6 @@ void apply_profile_object(AimProfile &p, const json &o)
 	jget_float2(o, "smith_model_gain", nullptr, p.mc.smithModelGain);
 	jget_float2(o, "smith_model_tau", nullptr, p.mc.smithModelTau);
 	jget_bool2(o, "smith_auto_tau", nullptr, p.mc.smithAutoTau);
-
-	jget_bool2(o, "slew_rate_group", nullptr, p.mc.slewRateEnabled);
-	jget_float2(o, "slew_rate_output_gain", nullptr, p.mc.slewRateOutputGain);
-	jget_float2(o, "slew_rate_response_smoothing", nullptr, p.mc.slewRateResponseSmoothing);
-	jget_float2(o, "slew_rate_approach_damping", nullptr, p.mc.slewRateApproachDamping);
-	jget_float2(o, "slew_rate_update_interval_ms", nullptr, p.mc.slewRateUpdateIntervalMs);
-	jget_float2(o, "slew_rate_normalization_scale", nullptr, p.mc.slewRateNormalizationScale);
 
 	jget_float2(o, "adaptive_pid_kp", nullptr, p.mc.adaptivePidKp);
 	jget_float2(o, "adaptive_pid_ki", nullptr, p.mc.adaptivePidKi);
@@ -607,12 +594,6 @@ json ConfigStore::to_json(const EngineConfig &c)
 		obs_flat[slot_key("smith_model_gain", i)] = m.smithModelGain;
 		obs_flat[slot_key("smith_model_tau", i)] = m.smithModelTau;
 		obs_flat[slot_key("smith_auto_tau", i)] = m.smithAutoTau;
-		obs_flat[slot_key("slew_rate_group", i)] = m.slewRateEnabled;
-		obs_flat[slot_key("slew_rate_output_gain", i)] = m.slewRateOutputGain;
-		obs_flat[slot_key("slew_rate_response_smoothing", i)] = m.slewRateResponseSmoothing;
-		obs_flat[slot_key("slew_rate_approach_damping", i)] = m.slewRateApproachDamping;
-		obs_flat[slot_key("slew_rate_update_interval_ms", i)] = m.slewRateUpdateIntervalMs;
-		obs_flat[slot_key("slew_rate_normalization_scale", i)] = m.slewRateNormalizationScale;
 		obs_flat[slot_key("adaptive_pid_kp", i)] = m.adaptivePidKp;
 		obs_flat[slot_key("adaptive_pid_ki", i)] = m.adaptivePidKi;
 		obs_flat[slot_key("adaptive_pid_kd", i)] = m.adaptivePidKd;
@@ -700,12 +681,6 @@ json ConfigStore::to_json(const EngineConfig &c)
 	    {"ghost_noise_intensity", m0.ghostNoiseIntensity},
 	    {"ghost_vertical_snap", m0.ghostVerticalSnapRatio},
 	    {"ghost_noise_freq", m0.ghostNoiseFreq},
-	    {"slew_rate_group", m0.slewRateEnabled},
-	    {"slew_rate_output_gain", m0.slewRateOutputGain},
-	    {"slew_rate_response_smoothing", m0.slewRateResponseSmoothing},
-	    {"slew_rate_approach_damping", m0.slewRateApproachDamping},
-	    {"slew_rate_update_interval_ms", m0.slewRateUpdateIntervalMs},
-	    {"slew_rate_normalization_scale", m0.slewRateNormalizationScale},
 	    {"enable_neural_path", a.enable_neural_path},
 	    {"neural_path_points", a.neural_path_points},
 	    {"neural_mouse_step_size", a.neural_mouse_step_size},
@@ -819,17 +794,11 @@ void ConfigStore::apply_obs_slot_keys(EngineConfig &c, const json &j, int slot)
 	    "recoil_pid_gain_scale",
 	    "derivative_predictor_group",
 	    "max_prediction_time",
-	    "smith_predictor_group",
-	    "smith_model_gain",
-	    "smith_model_tau",
-	    "smith_auto_tau",
-	    "slew_rate_group",
-	    "slew_rate_output_gain",
-	    "slew_rate_response_smoothing",
-	    "slew_rate_approach_damping",
-	    "slew_rate_update_interval_ms",
-	    "slew_rate_normalization_scale",
-	    "adaptive_pid_kp",
+"smith_predictor_group",
+    "smith_model_gain",
+    "smith_model_tau",
+    "smith_auto_tau",
+    "adaptive_pid_kp",
 	    "adaptive_pid_ki",
 	    "adaptive_pid_kd",
 	    "adaptive_pid_dead_zone",

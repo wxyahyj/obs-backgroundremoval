@@ -63,6 +63,7 @@ set(HOST_SOURCES
   ${YA_ROOT}/src/config/ConfigKeyMap.cpp
   ${YA_ROOT}/src/config/ConfigStore.cpp
   ${YA_ROOT}/src/capture/FrameSource.cpp
+  ${YA_ROOT}/src/capture/NdiCapture.cpp
   ${YA_ROOT}/src/core/obs_stubs.cpp
   ${YA_ROOT}/src/web/HttpServer.cpp
   ${YA_ROOT}/src/web/ApiRoutes.cpp
@@ -119,9 +120,7 @@ if(YA_WITH_AIM)
     ${YA_PARENT}/src/NtUserInjectPointerController.cpp
     ${YA_PARENT}/src/DerivativePredictor.cpp
     ${YA_PARENT}/src/SmithPredictor.cpp
-    ${YA_PARENT}/src/SlewRateController.cpp
     ${YA_PARENT}/src/OneEuroFilter.cpp
-    ${YA_PARENT}/src/aim_controller.cpp
     ${YA_PARENT}/src/mpid.cpp
     ${YA_PARENT}/src/curve.cpp
     ${YA_PARENT}/src/utils/GhostTracker.cpp
@@ -154,6 +153,33 @@ target_include_directories(yolo_host PRIVATE
   ${YA_ROOT}/src/aim
   ${YA_ROOT}/third_party
 )
+
+# ==========================================================================
+# NDI 采集后端 (双机作战: 主机推 NDI → 本机直收, 绕过本地抓屏)
+#
+# 默认关闭。启用: cmake -DENABLE_NDI=ON -DNDI_SDK_DIR="<NDI SDK根目录>" ..
+# 不链接 .lib —— NdiCapture.cpp 通过 NDIlib_v5_load() 从
+# Processing.NDI.Lib.x64.dll 动态取函数表; 缺 Runtime 时仅 NDI 后端不可用。
+# ==========================================================================
+option(ENABLE_NDI "Enable NDI capture backend (requires NDI SDK)" OFF)
+if(ENABLE_NDI)
+  if(NOT NDI_SDK_DIR)
+    set(NDI_SDK_DIR "$ENV{NDI_SDK_DIR}")
+  endif()
+  if(NOT NDI_SDK_DIR AND EXISTS "C:/Program Files/NDI/NDI 6 SDK/Include")
+    set(NDI_SDK_DIR "C:/Program Files/NDI/NDI 6 SDK")
+  endif()
+  if(NOT NDI_SDK_DIR)
+    message(FATAL_ERROR
+      "ENABLE_NDI=ON 但未找到 NDI SDK。用 -DNDI_SDK_DIR=<SDK根目录> 指定, "
+      "或从 https://ndi.video/for-developers/ndi-sdk/ 下载。")
+  endif()
+  message(STATUS "NDI SDK: ${NDI_SDK_DIR}")
+  target_compile_definitions(${PROJECT_NAME} PRIVATE HAVE_NDI_SDK)
+  target_include_directories(${PROJECT_NAME} PRIVATE "${NDI_SDK_DIR}/Include")
+else()
+  message(STATUS "NDI 支持: 关闭 (加 -DENABLE_NDI=ON 启用)")
+endif()
 
 target_link_libraries(yolo_host PRIVATE yolo_capture ws2_32 shell32 user32)
 target_compile_options(yolo_host PRIVATE /utf-8)
@@ -399,14 +425,11 @@ target_compile_options(yolo_config_test PRIVATE /utf-8)
 add_executable(yolo_core_test
   ${YA_ROOT}/test/core_test.cpp
   ${YA_PARENT}/src/AbstractMouseController.cpp
-  ${YA_PARENT}/src/aim_controller.cpp
   ${YA_PARENT}/src/mpid.cpp
   ${YA_PARENT}/src/curve.cpp
   ${YA_PARENT}/src/SmithPredictor.cpp
-  ${YA_PARENT}/src/SlewRateController.cpp
   ${YA_PARENT}/src/OneEuroFilter.cpp
   ${YA_PARENT}/src/DerivativePredictor.cpp
-    ${YA_PARENT}/src/DynamicPIDController.cpp
   ${YA_PARENT}/src/utils/GhostTracker.cpp
   ${YA_PARENT}/src/HungarianAlgorithm.cpp
   ${YA_ROOT}/src/aim/FullAimBridge.cpp
