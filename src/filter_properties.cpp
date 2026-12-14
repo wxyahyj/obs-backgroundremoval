@@ -233,6 +233,7 @@ obs_properties_t *yolo_detector_filter_properties(void *data)
 		obs_property_list_add_int(controllerTypeList, "MAKCU", 1);
 		obs_property_list_add_int(controllerTypeList, "罗技/雷蛇驱动", 2);
 		obs_property_list_add_int(controllerTypeList, "UU remote GvInput", 3);
+		obs_property_list_add_int(controllerTypeList, "TencInput", 4);
 		obs_property_list_add_int(controllerTypeList, "NtUserSendInput", 5);
 		obs_property_list_add_int(controllerTypeList, "NtUserInjectMouse", 6);
 		obs_property_list_add_int(controllerTypeList, "NtUserInjectPointer", 7);
@@ -441,36 +442,6 @@ obs_properties_t *yolo_detector_filter_properties(void *data)
 		obs_properties_add_group(props, propName, "Smith预估器", OBS_GROUP_CHECKABLE, smithProps);
 	}
 
-	// SlewRate控制器分组（限速平滑趋近+阻尼制动）
-	for (int i = 0; i < 5; i++) {
-		char propName[64];
-
-		snprintf(propName, sizeof(propName), "slew_rate_group_%d", i);
-		obs_properties_t *slewRateProps = obs_properties_create();
-
-		snprintf(propName, sizeof(propName), "slew_rate_output_gain_%d", i);
-		obs_property_t *slewGainProp = obs_properties_add_float_slider(slewRateProps, propName, "输出增益", 0.0f, 3.0f, 0.01f);
-		obs_property_set_long_description(slewGainProp, "基础输出增益系数，默认0.25");
-
-		snprintf(propName, sizeof(propName), "slew_rate_response_smoothing_%d", i);
-		obs_property_t *slewSmoothProp = obs_properties_add_float_slider(slewRateProps, propName, "响应平滑系数", 0.0f, 0.01f, 0.0001f);
-		obs_property_set_long_description(slewSmoothProp, "趋近项低通平滑系数，小值=更平滑，默认0.0008");
-
-		snprintf(propName, sizeof(propName), "slew_rate_approach_damping_%d", i);
-		obs_property_t *slewDampProp = obs_properties_add_float_slider(slewRateProps, propName, "趋近阻尼", 0.0f, 20.0f, 0.1f);
-		obs_property_set_long_description(slewDampProp, "误差持续缩小时的阻尼强度，抑制超调，默认5.0");
-
-		snprintf(propName, sizeof(propName), "slew_rate_update_interval_ms_%d", i);
-		obs_property_t *slewIntervalProp = obs_properties_add_float_slider(slewRateProps, propName, "更新间隔(ms)", 1.0f, 50.0f, 0.5f);
-		obs_property_set_long_description(slewIntervalProp, "控制器内部更新间隔，默认5.0ms");
-
-		snprintf(propName, sizeof(propName), "slew_rate_normalization_scale_%d", i);
-		obs_property_t *slewNormProp = obs_properties_add_float_slider(slewRateProps, propName, "归一化缩放", 1.0f, 30.0f, 0.5f);
-		obs_property_set_long_description(slewNormProp, "对误差进行归一化的缩放系数，默认5.0");
-
-		snprintf(propName, sizeof(propName), "slew_rate_group_%d", i);
-		obs_properties_add_group(props, propName, "SlewRate控制器(限速平滑趋近)", OBS_GROUP_CHECKABLE, slewRateProps);
-	}
 
 	// 自适应PID控制器分组（位置式+自适应积分增益+积分死区+双重抗饱和）
 	for (int i = 0; i < 5; i++) {
@@ -617,8 +588,7 @@ obs_properties_t *yolo_detector_filter_properties(void *data)
 	obs_property_t *algorithmTypeList = obs_properties_add_list(props, "algorithm_type_global", "控制算法", OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_INT);
 	obs_property_list_add_int(algorithmTypeList, "高级PID (动态P增益)", 0);
 	obs_property_list_add_int(algorithmTypeList, "专业PID (卡尔曼滤波)", 1);
-	obs_property_list_add_int(algorithmTypeList, "aim 控制器 (增量式PID+预测+噪声)", 2);
-	obs_property_set_long_description(algorithmTypeList, "选择控制算法：高级PID包含动态P增益、预测等功能；专业PID内置卡尔曼滤波和自适应增益；aim 控制器集成增量式PID+运动预测+柏林噪声");
+	obs_property_set_long_description(algorithmTypeList, "选择控制算法：高级PID包含动态P增益、预测等功能；专业PID内置卡尔曼滤波和自适应增益");
 	obs_property_set_modified_callback(algorithmTypeList, onPageChanged);
 	
 	// 专业PID参数组
@@ -657,32 +627,6 @@ obs_properties_t *yolo_detector_filter_properties(void *data)
 	obs_property_set_long_description(extKiRateProp, "卡尔曼滤波器采样率，影响积分和平滑");
 	obs_property_t *extKiDeadbandProp = obs_properties_add_float_slider(props, "external_ki_deadband", "积分死区", 0.0, 10.0, 0.01);
 	obs_property_set_long_description(extKiDeadbandProp, "误差变化超过此值时重置状态");
-
-	// aim 控制器参数组（增量式PID+运动预测+柏林噪声）
-	// 使用子容器，组可见时子属性自动跟随
-	obs_properties *aimProps = obs_properties_create();
-	obs_property_t *aimKpProp = obs_properties_add_float_slider(aimProps, "aim_kp", "比例增益 Kp", 0.0, 3.0, 0.01);
-	obs_property_set_long_description(aimKpProp, "aim 控制器比例增益，响应速度");
-	obs_property_t *aimKiProp = obs_properties_add_float_slider(aimProps, "aim_ki", "积分增益 Ki", 0.0, 0.5, 0.001);
-	obs_property_set_long_description(aimKiProp, "aim 控制器积分增益，消除稳态误差");
-	obs_property_t *aimKdProp = obs_properties_add_float_slider(aimProps, "aim_kd", "微分增益 Kd", 0.0, 0.2, 0.001);
-	obs_property_set_long_description(aimKdProp, "aim 控制器微分增益，抑制超调");
-	obs_property_t *aimNoiseEnabledProp = obs_properties_add_bool(aimProps, "aim_noise_enabled", "启用人类化抖动");
-	obs_property_set_long_description(aimNoiseEnabledProp, "启用柏林噪声模拟人类操作的自然抖动");
-	obs_property_set_modified_callback(aimNoiseEnabledProp, onPageChanged);
-	obs_property_t *aimNoiseAmpProp = obs_properties_add_float_slider(aimProps, "aim_noise_amplitude", "噪声幅度", 0.0, 20.0, 0.1);
-	obs_property_set_long_description(aimNoiseAmpProp, "柏林噪声幅度（像素），仅启用抖动时生效");
-	obs_property_t *aimPredWeightXProp = obs_properties_add_float_slider(aimProps, "aim_prediction_weight_x", "X轴预测权重", 0.0, 1.0, 0.01);
-	obs_property_set_long_description(aimPredWeightXProp, "aim 控制器自带运动预测器的X轴权重");
-	obs_property_t *aimPredWeightYProp = obs_properties_add_float_slider(aimProps, "aim_prediction_weight_y", "Y轴预测权重", 0.0, 1.0, 0.01);
-	obs_property_set_long_description(aimPredWeightYProp, "aim 控制器自带运动预测器的Y轴权重");
-	obs_property_t *aimRampTimeProp = obs_properties_add_float_slider(aimProps, "aim_ramp_time", "渐入时间(秒)", 0.0, 2.0, 0.01);
-	obs_property_set_long_description(aimRampTimeProp, "从初始缩放到满输出的过渡时间");
-	obs_property_t *aimInitScaleProp = obs_properties_add_float_slider(aimProps, "aim_init_scale", "初始缩放", 0.0, 1.0, 0.01);
-	obs_property_set_long_description(aimInitScaleProp, "锁定瞬间的输出缩放比例，避免大幅移动");
-	obs_property_t *aimOutputMaxProp = obs_properties_add_float_slider(aimProps, "aim_output_max", "最大输出", 1.0, 500.0, 1.0);
-	obs_property_set_long_description(aimOutputMaxProp, "aim 控制器单帧最大输出幅度");
-	obs_properties_add_group(props, "aim_controller_group", "aim 控制器配置", OBS_GROUP_NORMAL, aimProps);
 
 	// ========== 页面7: 准星检测 ==========
 #ifdef _WIN32
@@ -858,7 +802,6 @@ obs_properties_t *yolo_detector_filter_properties(void *data)
 	// page 3 PID全局
 	p = obs_properties_get(props, "dynamic_pid_group"); if (p) obs_property_set_visible(p, false);
 	p = obs_properties_get(props, "external_pid_group"); if (p) obs_property_set_visible(p, false);
-	p = obs_properties_get(props, "aim_controller_group"); if (p) obs_property_set_visible(p, false);
 	
 	// page 5 追踪
 	p = obs_properties_get(props, "tracking_group"); if (p) obs_property_set_visible(p, false);
@@ -1045,9 +988,6 @@ static void setPredictorPropertiesVisible(obs_properties_t *props, int configInd
 	// IMM 交互多模型
 	snprintf(propName, sizeof(propName), "imm_filter_group_%d", configIndex);
 	obs_property_set_visible(obs_properties_get(props, propName), visible);
-	// SlewRate控制器分组（CHECKABLE，勾选即启用）
-	snprintf(propName, sizeof(propName), "slew_rate_group_%d", configIndex);
-	obs_property_set_visible(obs_properties_get(props, propName), visible);
 	// 自适应PID控制器分组（CHECKABLE，勾选即启用）
 	snprintf(propName, sizeof(propName), "adaptive_pid_group_%d", configIndex);
 	obs_property_set_visible(obs_properties_get(props, propName), visible);
@@ -1071,6 +1011,7 @@ bool onConfigChanged(obs_properties_t *props, obs_property_t *property, obs_data
 	int currentConfig = (int)obs_data_get_int(settings, "mouse_config_select");
 	int page = (int)obs_data_get_int(settings, "settings_page");
 	int algorithm = (int)obs_data_get_int(settings, "algorithm_type_global");
+	if (algorithm < 0 || algorithm > 2) algorithm = 2;
 
 	for (int i = 0; i < 5; i++) {
 		bool isCurrentConfig = (i == currentConfig);
@@ -1130,12 +1071,6 @@ bool onConfigChanged(obs_properties_t *props, obs_property_t *property, obs_data
 	obs_property_set_visible(obs_properties_get(props, "external_ki_rate"), page == 3 && algorithm == 1);
 	obs_property_set_visible(obs_properties_get(props, "external_ki_deadband"), page == 3 && algorithm == 1);
 
-	// aim 控制器参数只在 algorithm == 2 时显示
-	// 子属性在子容器中，组可见时自动跟随；仅 aim_noise_amplitude 需根据开关单独控制
-	bool aimVisible = (page == 3 && algorithm == 2);
-	bool aimNoiseVisible = aimVisible && obs_data_get_bool(settings, "aim_noise_enabled");
-	obs_property_set_visible(obs_properties_get(props, "aim_controller_group"), aimVisible);
-	obs_property_set_visible(obs_properties_get(props, "aim_noise_amplitude"), aimNoiseVisible);
 
 	obs_property_set_visible(obs_properties_get(props, "mouse_config_select"), page == 2 || page == 3 || page == 4 || page == 6 || page == 7);
 	obs_property_set_visible(obs_properties_get(props, "test_makcu_connection"), page == 2);
@@ -1281,14 +1216,6 @@ bool onPageChanged(obs_properties_t *props, obs_property_t *property, obs_data_t
 	obs_property_set_visible(obs_properties_get(props, "external_rate_x"), page == 3 && algorithm == 1);
 	obs_property_set_visible(obs_properties_get(props, "external_rate_y"), page == 3 && algorithm == 1);
 
-	// aim 控制器参数只在 algorithm == 2 时显示
-	// 子属性在子容器中，组可见时自动跟随；仅 aim_noise_amplitude 需根据开关单独控制
-	{
-		bool aimVis = (page == 3 && algorithm == 2);
-		bool aimNoiseVis = aimVis && obs_data_get_bool(settings, "aim_noise_enabled");
-		obs_property_set_visible(obs_properties_get(props, "aim_controller_group"), aimVis);
-		obs_property_set_visible(obs_properties_get(props, "aim_noise_amplitude"), aimNoiseVis);
-	}
 
 	// 测试连接按钮只在基础页面显示
 	obs_property_set_visible(obs_properties_get(props, "test_makcu_connection"), page == 2);
@@ -1633,20 +1560,6 @@ void yolo_detector_filter_defaults(obs_data_t *settings)
 		snprintf(propName, sizeof(propName), "smith_model_tau_%d", i);
 		obs_data_set_default_double(settings, propName, 0.02);
 		snprintf(propName, sizeof(propName), "smith_auto_tau_%d", i);
-		obs_data_set_default_bool(settings, propName, true);
-		// SlewRate控制器默认值
-		snprintf(propName, sizeof(propName), "slew_rate_group_%d", i);
-		obs_data_set_default_bool(settings, propName, false);
-		snprintf(propName, sizeof(propName), "slew_rate_output_gain_%d", i);
-		obs_data_set_default_double(settings, propName, 0.25);
-		snprintf(propName, sizeof(propName), "slew_rate_response_smoothing_%d", i);
-		obs_data_set_default_double(settings, propName, 0.0008);
-		snprintf(propName, sizeof(propName), "slew_rate_approach_damping_%d", i);
-		obs_data_set_default_double(settings, propName, 5.0);
-		snprintf(propName, sizeof(propName), "slew_rate_update_interval_ms_%d", i);
-		obs_data_set_default_double(settings, propName, 5.0);
-		snprintf(propName, sizeof(propName), "slew_rate_normalization_scale_%d", i);
-		obs_data_set_default_double(settings, propName, 5.0);
 		// 自适应PID控制器默认值
 		snprintf(propName, sizeof(propName), "adaptive_pid_group_%d", i);
 		obs_data_set_default_bool(settings, propName, false);
@@ -1794,18 +1707,6 @@ void yolo_detector_filter_defaults(obs_data_t *settings)
     obs_data_set_default_double(settings, "external_kd_limit", 9900.0);
     obs_data_set_default_double(settings, "external_output_limit", 0.0);
     obs_data_set_default_double(settings, "external_ki_rate", 0.05);
-    obs_data_set_default_double(settings, "external_ki_deadband", 0.5);
-    // aim 控制器参数默认值
-    obs_data_set_default_double(settings, "aim_kp", 0.6);
-    obs_data_set_default_double(settings, "aim_ki", 0.01);
-    obs_data_set_default_double(settings, "aim_kd", 0.007);
-    obs_data_set_default_bool(settings, "aim_noise_enabled", false);
-    obs_data_set_default_double(settings, "aim_noise_amplitude", 2.0);
-    obs_data_set_default_double(settings, "aim_prediction_weight_x", 0.3);
-    obs_data_set_default_double(settings, "aim_prediction_weight_y", 0.1);
-    obs_data_set_default_double(settings, "aim_ramp_time", 0.3);
-    obs_data_set_default_double(settings, "aim_init_scale", 0.6);
-    obs_data_set_default_double(settings, "aim_output_max", 128.0);
     obs_data_set_default_double(settings, "incremental_side_comp_denom", 1.0);
     obs_data_set_default_double(settings, "incremental_input_alpha", 0.3);
     obs_data_set_default_double(settings, "incremental_d_alpha", 0.2);
@@ -2223,20 +2124,6 @@ void yolo_detector_filter_update(void *data, obs_data_t *settings)
 		snprintf(propName, sizeof(propName), "smith_model_tau_%d", i);
 		tf->mouseConfigs[i].smithModelTau = (float)obs_data_get_double(settings, propName);
 		snprintf(propName, sizeof(propName), "smith_auto_tau_%d", i);
-		tf->mouseConfigs[i].smithAutoTau = obs_data_get_bool(settings, propName);
-		// SlewRate控制器参数
-		snprintf(propName, sizeof(propName), "slew_rate_group_%d", i);
-		tf->mouseConfigs[i].slewRateEnabled = obs_data_get_bool(settings, propName);
-		snprintf(propName, sizeof(propName), "slew_rate_output_gain_%d", i);
-		tf->mouseConfigs[i].slewRateOutputGain = (float)obs_data_get_double(settings, propName);
-		snprintf(propName, sizeof(propName), "slew_rate_response_smoothing_%d", i);
-		tf->mouseConfigs[i].slewRateResponseSmoothing = (float)obs_data_get_double(settings, propName);
-		snprintf(propName, sizeof(propName), "slew_rate_approach_damping_%d", i);
-		tf->mouseConfigs[i].slewRateApproachDamping = (float)obs_data_get_double(settings, propName);
-		snprintf(propName, sizeof(propName), "slew_rate_update_interval_ms_%d", i);
-		tf->mouseConfigs[i].slewRateUpdateIntervalMs = (float)obs_data_get_double(settings, propName);
-		snprintf(propName, sizeof(propName), "slew_rate_normalization_scale_%d", i);
-		tf->mouseConfigs[i].slewRateNormalizationScale = (float)obs_data_get_double(settings, propName);
 		// 自适应PID控制器参数
 		snprintf(propName, sizeof(propName), "adaptive_pid_kp_%d", i);
 		tf->mouseConfigs[i].adaptivePidKp = (float)obs_data_get_double(settings, propName);
@@ -2301,18 +2188,6 @@ void yolo_detector_filter_update(void *data, obs_data_t *settings)
 	tf->externalOutputLimit = (float)obs_data_get_double(settings, "external_output_limit");
 	tf->externalKiRate = (float)obs_data_get_double(settings, "external_ki_rate");
 	tf->externalKiDeadband = (float)obs_data_get_double(settings, "external_ki_deadband");
-
-	// aim 控制器参数读取
-	tf->aimKp = (float)obs_data_get_double(settings, "aim_kp");
-	tf->aimKi = (float)obs_data_get_double(settings, "aim_ki");
-	tf->aimKd = (float)obs_data_get_double(settings, "aim_kd");
-	tf->aimNoiseEnabled = obs_data_get_bool(settings, "aim_noise_enabled");
-	tf->aimNoiseAmplitude = (float)obs_data_get_double(settings, "aim_noise_amplitude");
-	tf->aimPredictionWeightX = (float)obs_data_get_double(settings, "aim_prediction_weight_x");
-	tf->aimPredictionWeightY = (float)obs_data_get_double(settings, "aim_prediction_weight_y");
-	tf->aimRampTime = (float)obs_data_get_double(settings, "aim_ramp_time");
-	tf->aimInitScale = (float)obs_data_get_double(settings, "aim_init_scale");
-	tf->aimOutputMax = (float)obs_data_get_double(settings, "aim_output_max");
 
 	bool hasEnabledConfig = false;
 	for (int i = 0; i < 5; i++) {

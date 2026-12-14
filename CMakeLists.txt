@@ -191,9 +191,38 @@ elseif(MSVC)
     "/DELAYLOAD:avutil-59.dll"
     "/DELAYLOAD:swscale-8.dll")
 
+  # ==========================================================================
+  # NDI 直收通道 (双机作战: 主机推 NDI → 辅机插件直收, 绕过 OBS 渲染管线)
+  #
+  # 默认关闭。启用需 NDI SDK 头文件:
+  #   cmake -DENABLE_NDI=ON -DNDI_SDK_DIR="C:/Program Files/NDI/NDI 6 SDK" ..
+  #
+  # 不使用 .lib 链接 —— NdiReceiver.cpp 通过 NDIlib_v5_load() 从
+  # Processing.NDI.Lib.x64.dll 动态取函数表, 缺 Runtime 时只禁用 NDI 功能。
+  # ==========================================================================
+  target_sources(${CMAKE_PROJECT_NAME} PRIVATE src/ndi/NdiReceiver.cpp)
+  option(ENABLE_NDI "Enable NDI capture (requires NDI SDK)" OFF)
+  if(ENABLE_NDI)
+    if(NOT NDI_SDK_DIR)
+      set(NDI_SDK_DIR "$ENV{NDI_SDK_DIR}")
+    endif()
+    if(NOT NDI_SDK_DIR AND EXISTS "C:/Program Files/NDI/NDI 6 SDK/Include")
+      set(NDI_SDK_DIR "C:/Program Files/NDI/NDI 6 SDK")
+    endif()
+    if(NOT NDI_SDK_DIR)
+      message(FATAL_ERROR
+        "ENABLE_NDI=ON 但未找到 NDI SDK。请用 -DNDI_SDK_DIR=<SDK根目录> 指定，"
+        "或从 https://ndi.video/for-developers/ndi-sdk/ 下载后重试。")
+    endif()
+    message(STATUS "NDI SDK: ${NDI_SDK_DIR}")
+    target_compile_definitions(${CMAKE_PROJECT_NAME} PRIVATE HAVE_NDI_SDK)
+    target_include_directories(${CMAKE_PROJECT_NAME} PRIVATE "${NDI_SDK_DIR}/Include")
+  else()
+    message(STATUS "NDI 支持: 关闭 (加 -DENABLE_NDI=ON 启用)")
+  endif()
+
   # MAKCU SDK: 硬件按键监控 (双机场景主机按键经固件上报) + 高帧率移动
-  target_sources(${CMAKE_PROJECT_NAME} PRIVATE
-    src/makcu/src/makcu.cpp
+  target_sources(${CMAKE_PROJECT_NAME} PRIVATE    src/makcu/src/makcu.cpp
     src/makcu/src/serialport.cpp)
   target_include_directories(${CMAKE_PROJECT_NAME} PRIVATE
     "${CMAKE_SOURCE_DIR}/src/makcu/include")
@@ -354,13 +383,10 @@ if(WIN32)
       src/logi_driver.cpp
       src/DerivativePredictor.cpp
       src/SmithPredictor.cpp
-      src/SlewRateController.cpp
-      src/aim_controller.cpp
       src/MouseControllerFactory.cpp
       src/ConfigManager.cpp
       src/HungarianAlgorithm.cpp
       src/RecoilPatternManager.cpp
-      src/DynamicPIDController.cpp
       src/mpid.cpp
       src/OneEuroFilter.cpp
       src/curve.cpp
