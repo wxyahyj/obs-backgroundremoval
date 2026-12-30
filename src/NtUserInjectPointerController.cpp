@@ -153,6 +153,36 @@ void NtUserInjectPointerController::moveMouse(int dx, int dy)
     SetCursorPos(newX, newY);
 }
 
+GimbalServoController::Receipt NtUserInjectPointerController::executeServoCounts(int dx, int dy)
+{
+    GimbalServoController::Receipt receipt;
+    if (dx == 0 && dy == 0) {
+        return receipt;
+    }
+    if (isAvailable()) {
+        // 该后端是绝对坐标触摸/光标注入，没有“相对整数 counts”的硬件写入，
+        // 无法向 GmcProbe/DelayCompensator 回报真实执行值，故不虚报、不下发。
+        static bool warned = false;
+        if (!warned) {
+            warned = true;
+            obs_log(LOG_ERROR,
+                    "[NtUserInjectPtr] DelayServo requires real relative counts; this absolute-pointer backend is unsupported (use WindowsAPI/MAKCU/HID relative backend)");
+        }
+        return receipt;
+    }
+    INPUT input = {};
+    input.type = INPUT_MOUSE;
+    input.mi.dwFlags = MOUSEEVENTF_MOVE;
+    input.mi.dx = dx;
+    input.mi.dy = dy;
+    if (SendInput(1, &input, sizeof(INPUT)) == 1) {
+        receipt.executedX = dx;
+        receipt.executedY = dy;
+        receipt.writeTime = GimbalServoController::Clock::now();
+    }
+    return receipt;
+}
+
 void NtUserInjectPointerController::performClickDown()
 {
     if (!isAvailable()) {

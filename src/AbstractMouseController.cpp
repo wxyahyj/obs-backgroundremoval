@@ -5,6 +5,10 @@
 #include <plugin-support.h>
 #include <cmath>
 #include <algorithm>
+#include <thread>
+#include <cstdint>
+#include <mutex>
+#include <atomic>
 #include "SpeedGainSchedule.hpp"
 
 AbstractMouseController::AbstractMouseController()
@@ -369,6 +373,67 @@ void AbstractMouseController::setInferenceTimeMs(float ms)
     avgInferenceTimeMs_ = ms;
 }
 
+void AbstractMouseController::setDetectionCaptureTime(std::chrono::steady_clock::time_point captureTime)
+{
+    std::lock_guard<std::mutex> lock(mutex);
+    lastDetectionCaptureTime_ = captureTime;
+    hasDetectionCaptureTime_ = true;
+}
+
+void AbstractMouseController::requestDelayCalibrationToggle()
+{
+    delayCalibToggleRequested_.store(true, std::memory_order_release);
+}
+
+bool AbstractMouseController::isDelayCalibrationActive() const
+{
+    return delayCalibActiveMirror_.load(std::memory_order_acquire);
+}
+
+bool AbstractMouseController::takeDelayCalibrationWriteback(double& latencyMs, double& gainX, double& gainY)
+{
+    std::lock_guard<std::mutex> lock(mutex);
+    if (!delayCalibWritebackPending_) {
+        return false;
+    }
+    latencyMs = delayCalibWritebackLatencyMs_;
+    gainX = delayCalibWritebackGainX_;
+    gainY = delayCalibWritebackGainY_;
+    delayCalibWritebackPending_ = false;
+    return true;
+}
+
+void AbstractMouseController::setDelayCalibrationFrame(const uint8_t* bgr, int width, int height,
+                                                       std::chrono::steady_clock::time_point captureTime)
+{
+    if (!bgr || width <= 0 || height <= 0) {
+        return;
+    }
+    const size_t bytes = static_cast<size_t>(width) * static_cast<size_t>(height) * 3u;
+    std::lock_guard<std::mutex> lock(mutex);
+    if (!gimbalServo_.CalibrationEngaged() || captureTime.time_since_epoch().count() == 0) {
+        return;
+    }
+    GimbalServoController::Frame frame;
+    frame.captureTime = captureTime;
+    frame.width = width;
+    frame.height = height;
+    frame.bgr.assign(bgr, bgr + bytes);
+    if (gimbalFrames_.size() >= kMaxGimbalCalibFrames) {
+        gimbalFrames_.pop_front();
+        obs_log(LOG_WARNING, "[%s] GmcProbe calibration frame queue full, dropped oldest frame",
+                getLogPrefix());
+    }
+    gimbalFrames_.push_back(std::move(frame));
+}
+
+GimbalServoController::Receipt AbstractMouseController::executeServoCounts(int dx, int dy)
+{
+    (void)dx;
+    (void)dy;
+    return GimbalServoController::Receipt{};
+}
+
 // 默认: 查本机虚拟键状态。MAKCU 等硬件控制器覆写 (双机场景经设备上报).
 bool AbstractMouseController::isPhysicalButtonPressed(int vk)
 {
@@ -382,7 +447,90 @@ void AbstractMouseController::tick()
 {
     std::lock_guard<std::mutex> lock(mutex);
 
+    // ==== 云台伺服专项适配：标定与两轴闭环都在本 tick 线程、本互斥锁内完成 ====
+    const bool delayAlgo = (config.algorithmType == AlgorithmType::DelayCompensator);
+    if (!delayAlgo && gimbalServo_.CalibrationEngaged()) {
+        gimbalServo_.AbortCalibration();
+        gimbalFrames_.clear();
+        delayCalibActiveMirror_.store(false, std::memory_order_release);
+    }
+    if (delayAlgo) {
+        const auto now = std::chrono::steady_clock::now();
+        if (delayCalibToggleRequested_.exchange(false, std::memory_order_acq_rel)) {
+            const auto outcome = gimbalServo_.ToggleCalibration(now, isDeviceConnected());
+            switch (outcome) {
+            case GimbalServoController::ToggleOutcome::Scheduled:
+                gimbalLoggedNotCalibrated_ = false;
+                obs_log(LOG_INFO, "[%s] GmcProbe calibration scheduled in 5s; switch to game now (pulse=40.0 counts, rounds=6)",
+                        getLogPrefix());
+                break;
+            case GimbalServoController::ToggleOutcome::CancelledCountdown:
+                gimbalFrames_.clear();
+                obs_log(LOG_INFO, "[%s] GmcProbe calibration countdown cancelled", getLogPrefix());
+                break;
+            case GimbalServoController::ToggleOutcome::Stopped:
+                gimbalFrames_.clear();
+                obs_log(LOG_INFO, "[%s] GmcProbe calibration stopped by user", getLogPrefix());
+                break;
+            case GimbalServoController::ToggleOutcome::AbortedNotConnected:
+                obs_log(LOG_ERROR, "[%s] GmcProbe calibration aborted: input device not connected",
+                        getLogPrefix());
+                break;
+            }
+            delayCalibActiveMirror_.store(gimbalServo_.CalibrationEngaged(), std::memory_order_release);
+        }
+        if (gimbalServo_.CalibrationEngaged()) {
+            const GimbalServoController::Executor exec = [this](int dx, int dy) {
+                return executeServoCounts(dx, dy);
+            };
+            auto step = gimbalServo_.StepCalibration(now, isDeviceConnected(), gimbalFrames_, exec);
+            delayCalibActiveMirror_.store(gimbalServo_.CalibrationEngaged(), std::memory_order_release);
+            if (step.started) {
+                obs_log(LOG_INFO, "[%s] GmcProbe calibration started (pulse=40.0 counts, rounds=6)",
+                        getLogPrefix());
+            }
+            if (step.abortedNotConnected) {
+                obs_log(LOG_ERROR, "[%s] GmcProbe calibration aborted: input device not connected",
+                        getLogPrefix());
+            }
+            if (step.pulseRejected) {
+                obs_log(LOG_ERROR, "[%s] GmcProbe calibration aborted: pulse not executed by controller (requested %d,%d; executed %d,%d)",
+                        getLogPrefix(), step.requestedX, step.requestedY,
+                        step.receipt.executedX, step.receipt.executedY);
+            }
+            if (step.finished) {
+                if (step.success) {
+                    delayCalibWritebackPending_ = true;
+                    delayCalibWritebackLatencyMs_ = step.latencyMs;
+                    delayCalibWritebackGainX_ = step.gainX;
+                    delayCalibWritebackGainY_ = step.gainY;
+                    config.delayLatencyMs = static_cast<float>(step.latencyMs);
+                    config.delayPixelsPerCountX = static_cast<float>(step.gainX);
+                    config.delayPixelsPerCountY = static_cast<float>(step.gainY);
+                    obs_log(LOG_INFO, "[%s] GmcProbe calibration done: latency=%.3fms gainX=%.4f gainY=%.4f (Configure applied)",
+                            getLogPrefix(), step.latencyMs, step.gainX, step.gainY);
+                } else {
+                    obs_log(LOG_WARNING, "[%s] GmcProbe calibration failed, Fail=%d (%s)",
+                            getLogPrefix(), static_cast<int>(step.fail),
+                            GimbalServoFailText(step.fail));
+                }
+                gimbalServo_.MarkTargetLost();
+                gimbalFrames_.clear();
+                gimbalLoggedNotCalibrated_ = false;
+                delayCalibActiveMirror_.store(false, std::memory_order_release);
+            }
+            if (step.engaged) {
+                return;
+            }
+        } else {
+            delayCalibActiveMirror_.store(false, std::memory_order_release);
+            gimbalFrames_.clear();
+        }
+    }
+
     if (!config.enableMouseControl) {
+        // 指南：目标丢失/退出闭环时 SetEvidenceGate(false) + ResetFeedforward()
+        gimbalServo_.MarkTargetLost();
         if (autoTriggerHolding) {
             performClickUp();
             autoTriggerHolding = false;
@@ -398,8 +546,10 @@ void AbstractMouseController::tick()
     // ========================================
     // DEBUG_LOG: 热键/AIM入口状态 (每30帧一次避免刷屏)
     // ========================================
-    static int s_hotkeyLogCounter = 0;
-    if (s_hotkeyLogCounter++ % 30 == 0) {
+    static auto s_lastHotkeyLogTime = std::chrono::steady_clock::time_point{};
+    const auto nowHotkey = std::chrono::steady_clock::now();
+    if (nowHotkey - s_lastHotkeyLogTime >= std::chrono::milliseconds(1000)) {
+        s_lastHotkeyLogTime = nowHotkey;
         obs_log(LOG_INFO, "[%s] AIM_ENTRY: hotkey=%d(0x%02X) pressed=%d continuous=%d shouldAim=%d isMoving=%d locked=%d dets=%zu infW=%d infH=%d fov=%d",
                 getLogPrefix(),
                 config.hotkeyVirtualKey, config.hotkeyVirtualKey & 0xFF,
@@ -431,6 +581,9 @@ void AbstractMouseController::tick()
         }
         yUnlockActive = false;
         releaseAutoTrigger();
+        if (config.algorithmType == AlgorithmType::DelayCompensator) {
+            gimbalServo_.MarkTargetLost();
+        }
         return;
     }
 
@@ -463,8 +616,9 @@ void AbstractMouseController::tick()
     Detection* target = selectTarget();
     if (!target) {
         // DEBUG_LOG: target=nullptr 情况
-        static int s_nullTargetLog = 0;
-        if (s_nullTargetLog++ % 30 == 0) {
+        static auto s_lastNullTargetLogTime = std::chrono::steady_clock::time_point{};
+        if (now - s_lastNullTargetLogTime >= std::chrono::milliseconds(1000)) {
+            s_lastNullTargetLogTime = now;
             obs_log(LOG_INFO, "[%s] TARGET_NULL: locked=%d missCnt=%d/%d dets=%zu isMoving=%d → %s",
                     getLogPrefix(),
                     lockedTrackId, lockMissCount_, kMaxLockMissFrames,
@@ -499,6 +653,9 @@ void AbstractMouseController::tick()
                 releaseAutoTrigger();
                 lastAutoTriggerTime = now;
             }
+        }
+        if (config.algorithmType == AlgorithmType::DelayCompensator) {
+            gimbalServo_.MarkTargetLost();
         }
         return;
     }
@@ -639,6 +796,109 @@ void AbstractMouseController::tick()
     float errorX = targetPixelX - fovCenterX + config.screenOffsetX;
     float errorY = targetPixelY - fovCenterY + config.screenOffsetY;
 
+    // ============ 云台视觉伺服 (DelayCompensator) —— 专项严格适配层 ============
+    // 两轴闭环全部委托给 GimbalServoController；本处只准备误差/偏置/时间戳并记录日志。
+    if (config.algorithmType == AlgorithmType::DelayCompensator) {
+        if (lastAppliedAlgorithm_ != AlgorithmType::DelayCompensator) {
+            gimbalServo_.MarkTargetLost();
+            gimbalLoggedNotCalibrated_ = false;
+            lastAppliedAlgorithm_ = AlgorithmType::DelayCompensator;
+        }
+
+        isMoving = true;
+        if (!gimbalServo_.IsCalibrated()) {
+            if (!gimbalLoggedNotCalibrated_) {
+                gimbalLoggedNotCalibrated_ = true;
+                obs_log(LOG_WARNING, "[%s] DelayServo: not calibrated; closed loop disabled (run GmcProbe calibration first)",
+                        getLogPrefix());
+            }
+            return;
+        }
+
+        GimbalServoController::TrackingInput in;
+        in.validCaptureTime = hasDetectionCaptureTime_ &&
+                              lastDetectionCaptureTime_.time_since_epoch().count() != 0;
+        in.captureTime = lastDetectionCaptureTime_;
+        in.now = now;
+        in.trackId = lockedTrackId;
+        // 误差 = 目标像素 − 视场中心（不含期望偏置）；Y 目标像素已含 targetYOffset 调整
+        in.errorX = static_cast<double>(targetPixelX - fovCenterX);
+        in.errorY = static_cast<double>(targetPixelY - fovCenterY);
+        // 期望偏置为常量，只有用户改配置才阶跃；不再把随框高变化的 yOffsetPixels 塞进 aimOffset
+        in.aimOffsetX = static_cast<double>(config.screenOffsetX);
+        in.aimOffsetY = static_cast<double>(config.screenOffsetY);
+        in.maxPixelMove = static_cast<double>(config.maxPixelMove);
+        in.frameWidth = config.inferenceFrameWidth;
+        in.frameHeight = config.inferenceFrameHeight;
+        in.tuning.responseAlpha = static_cast<double>(std::clamp(config.delayResponseAlpha, 0.01f, 10.0f));
+        in.tuning.compensationStrength = static_cast<double>(std::max(0.0f, config.delayCompensationStrength));
+        in.tuning.softStartRate = static_cast<double>(std::clamp(config.delaySoftStartRate, 0.01f, 10.0f));
+
+        const GimbalServoController::Executor exec = [this](int dx, int dy) {
+            return executeServoCounts(dx, dy);
+        };
+        const auto result = gimbalServo_.Tick(in, exec);
+
+        if (result.status == GimbalServoController::Status::InvalidCaptureTime) {
+            static auto s_lastNoCaptureLogTime = std::chrono::steady_clock::time_point{};
+            if (now - s_lastNoCaptureLogTime >= std::chrono::milliseconds(1000)) {
+                s_lastNoCaptureLogTime = now;
+                obs_log(LOG_WARNING, "[%s] DelayServo: frame without capture/exposure timestamp rejected (no Update, no drive)",
+                        getLogPrefix());
+            }
+            return;
+        }
+        if (result.status == GimbalServoController::Status::NonFinite) {
+            static auto s_lastNonFiniteLogTime = std::chrono::steady_clock::time_point{};
+            if (now - s_lastNonFiniteLogTime >= std::chrono::milliseconds(1000)) {
+                s_lastNonFiniteLogTime = now;
+                obs_log(LOG_WARNING, "[%s] DelayServo: non-finite controller output, no drive",
+                        getLogPrefix());
+            }
+            return;
+        }
+        if (result.status != GimbalServoController::Status::Ok) {
+            return; // DuplicateCapture：同一采集帧只 Update 一次
+        }
+
+        const int execX = result.receipt.executedX;
+        const int execY = result.receipt.executedY;
+        const double latMs = gimbalServo_.CalibrationLatencyMs();
+        const double ppcX = gimbalServo_.CalibrationPpcX();
+        const double ppcY = gimbalServo_.CalibrationPpcY();
+
+        static auto s_lastDelayServoLogTime = std::chrono::steady_clock::time_point{};
+        if (now - s_lastDelayServoLogTime >= std::chrono::milliseconds(1000)) {
+            s_lastDelayServoLogTime = now;
+            obs_log(LOG_INFO,
+                    "[%s] DelayServo: err=(%.1f,%.1f) off=(%.1f,%.1f) cmd=(%.2f,%.2f) req=(%d,%d) exec=(%d,%d) gate=%d stable=%d disturbed=%d ppc=(%.4f,%.4f) lat=%.3fms "
+                    "filtErr=(%.2f,%.2f) axisLat=(%.2f,%.2f) lead=(%.2f,%.2f) delagLead=(%.2f,%.2f) latLag=(%.2f,%.2f)",
+                    getLogPrefix(), in.errorX, in.errorY, in.aimOffsetX, in.aimOffsetY, result.cmdX, result.cmdY,
+                    result.requestedX, result.requestedY, execX, execY,
+                    result.evidenceGate ? 1 : 0, result.stableFrames, result.externallyDisturbed ? 1 : 0,
+                    ppcX, ppcY, latMs,
+                    result.filteredErrorX, result.filteredErrorY,
+                    result.axisLatencyXMs, result.axisLatencyYMs,
+                    result.predictionLeadX, result.predictionLeadY,
+                    result.deLaggedLeadX, result.deLaggedLeadY,
+                    result.latencyLagX, result.latencyLagY);
+        }
+
+        if (pidDataCallback_) {
+            PidDebugData data;
+            data.errorX = errorX;
+            data.errorY = errorY;
+            data.outputX = static_cast<float>(execX);
+            data.outputY = static_cast<float>(execY);
+            data.targetX = targetPixelX;
+            data.targetY = targetPixelY;
+            data.algorithmType = 2; // DelayCompensator
+            data.timestamp = std::chrono::steady_clock::now();
+            pidDataCallback_(data);
+        }
+        return;
+    }
+
     // OneEuro：自适应截止，静止压抖、快移少滞后（Casiez 2012）
     if (config.useOneEuroFilter) {
         if (lockedTrackId != oneEuroLockedTrackId_) {
@@ -771,8 +1031,9 @@ void AbstractMouseController::tick()
     float moveX = 0.0f, moveY = 0.0f;
 
     // DEBUG_LOG: 算法分发起点
-    static int s_algoDispatchLog = 0;
-    if (s_algoDispatchLog++ % 20 == 0) {
+    static auto s_lastAlgoDispatchLogTime = std::chrono::steady_clock::time_point{};
+    if (now - s_lastAlgoDispatchLogTime >= std::chrono::milliseconds(1000)) {
+        s_lastAlgoDispatchLogTime = now;
         const char* algoName = "UNKNOWN";
         switch (config.algorithmType) {
             case AlgorithmType::AdvancedPID:  algoName = "AdvancedPID"; break;
@@ -848,8 +1109,9 @@ void AbstractMouseController::tick()
             moveY = filteredY;
 
             // DEBUG_LOG: AdvancedPID 内部输出值（每20帧）
-            static int s_advLog = 0;
-            if (s_advLog++ % 20 == 0) {
+            static auto s_lastAdvLogTime = std::chrono::steady_clock::time_point{};
+            if (now - s_lastAdvLogTime >= std::chrono::milliseconds(1000)) {
+                s_lastAdvLogTime = now;
                 obs_log(LOG_INFO, "[%s] AdvancedPID: GAIN pMin=%.3f pMax=%.3f pSlope=%.2f kd=%.3f ki=%.3f | OUT err=(%.3f,%.3f) P=(%.3f,%.3f) I=(%.3f,%.3f)(gain=%.3f/%.3f) D=(%.3f,%.3f) raw=(%.3f,%.3f) kf=(%.3f,%.3f) move=(%.1f,%.1f)",
                         getLogPrefix(),
                         config.pidPMin, config.pidPMax, config.pidPSlope, config.pidD, config.pidI,
@@ -919,8 +1181,9 @@ void AbstractMouseController::tick()
             // 关键: AiMod 的 P 项经 atan2 压缩后有天花板, 且最终输出还乘以
             // kpIntegral(0~1 的自适应调制系数)。kpIntegral 增长极慢是
             // "参数拉满但速度上不去" 的最可能原因, 故显式打印。
-            static int s_aimodLog = 0;
-            if (s_aimodLog++ % 20 == 0) {
+            static auto s_lastAimodLogTime = std::chrono::steady_clock::time_point{};
+            if (now - s_lastAimodLogTime >= std::chrono::milliseconds(1000)) {
+                s_lastAimodLogTime = now;
                 obs_log(LOG_INFO,
                     "[%s] AiMod: GAIN kpX=%.2f kdX=%.3f predictX=%.2f rateX=%.3f kiRate=%.4f "
                     "kpLimit=%.0f kiLimit=%.0f outLimit=%.0f | STATE kpInt=%.4f kiInt=%.4f "
@@ -986,7 +1249,9 @@ void AbstractMouseController::tick()
             moveY = static_cast<float>(moveY * decay);
         }
         // 诊断采样: 每 120 tick 打一次 (双机移动抖动排查)
-        if (logCounter_++ % 120 == 0) {
+        static auto s_lastTickDiagLogTime = std::chrono::steady_clock::time_point{};
+        if (now - s_lastTickDiagLogTime >= std::chrono::milliseconds(1000)) {
+            s_lastTickDiagLogTime = now;
             obs_log(LOG_INFO, "[%s] tick诊断 err=(%.1f,%.1f) move=(%.1f,%.1f) sinceDet=%.1fms det=%zu locked=%d",
                     getLogPrefix(), errorX, errorY, moveX, moveY, sinceDetMs,
                     currentDetections.size(), lockedTrackId);
@@ -1143,9 +1408,11 @@ void AbstractMouseController::tick()
     subpixelAccumX_ = std::clamp(subpixelAccumX_, -2.0f, 2.0f);
     subpixelAccumY_ = std::clamp(subpixelAccumY_, -2.0f, 2.0f);
 
-    // DEBUG_LOG: 最终输出+发送 - 每10帧打印一次（排查"动一次就不动"必看）
-    static int s_sendLog = 0;
-    if (s_sendLog++ % 10 == 0 || sendDx != 0 || sendDy != 0) {
+    // DEBUG_LOG: 最终输出+发送 - 时间节流（最多每 250ms 一条），避免热路径同步日志拖慢渲染线程
+    static auto s_lastSendLogTime = std::chrono::steady_clock::time_point{};
+    const auto nowSendLog = std::chrono::steady_clock::now();
+    if (nowSendLog - s_lastSendLogTime >= std::chrono::milliseconds(250)) {
+        s_lastSendLogTime = nowSendLog;
         obs_log(LOG_INFO, "[%s] SEND: algo=%d movePre=(%.4f,%.4f) final=(%.4f,%.4f) "
                          "accum=(%.4f,%.4f) accRem=(%.4f,%.4f) → SendInput(%+d,%+d) "
                          "yUnlock=%d timeBased=%d targetFPS=%.0f firing=%d recoil=%d",
@@ -1159,17 +1426,12 @@ void AbstractMouseController::tick()
                 config.targetFrameRate,
                 firing ? 1 : 0,
                 (config.autoRecoilControlEnabled && firing) ? 1 : 0);
-    } else {
-        // 每30帧即使 send=0 也打印一次心跳（确认 tick 没停）
-        static int s_heartbeatLog = 0;
-        if (s_heartbeatLog++ % 30 == 0) {
-            obs_log(LOG_INFO, "[%s] SEND_HEARTBEAT: algo=%d final=(%.4f,%.4f) accRem=(%.4f,%.4f) → SendInput(0,0) [no integer reached yet]",
-                    getLogPrefix(), (int)config.algorithmType,
-                    finalMoveX, finalMoveY, subpixelAccumX_, subpixelAccumY_);
-        }
     }
 
-    moveMouse(sendDx, sendDy);
+    // 只在整数位移非零时下发，避免每 tick 发送 (0,0) 的无效 SendInput 淹没系统输入队列
+    if (sendDx != 0 || sendDy != 0) {
+        moveMouse(sendDx, sendDy);
+    }
 }
 
 // ============ 共用前置滤波链 (Smith / IMM / 变分贝叶斯 / 导数预测) ============

@@ -11,6 +11,8 @@
 #include <chrono>
 #include <string>
 #include <cmath>
+#include <atomic>
+#include <cstdint>
 #include "MouseControllerInterface.hpp"
 #include "DerivativePredictor.hpp"
 #include "SmithPredictor.hpp"
@@ -23,6 +25,10 @@
 #include "utils/GhostTracker.hpp"
 #include "AiModPidController.hpp"
 #include "HumanTrajectoryGenerator.hpp"
+#include "DelayCompensator.h"
+#include "GlobalMotionProbe.h"
+#include "GimbalServoController.hpp"
+#include <deque>
 
 // 切换到逆向重构的 PidController（来自 mpid.hpp 的 mist::reconstructed 命名空间）
 using mist::reconstructed::PidController;
@@ -166,6 +172,23 @@ protected:
     ya::HumanTrajectoryGenerator humanTraj_;
     bool humanTrajModelLoaded_ = false;
 
+    // ==== 云台视觉伺服专项适配：唯一持有 DelayCompensator 两轴 + GmcProbe + 标定状态 ====
+    // 全部只在 tick 线程（持 mutex）访问；渲染线程只投递标定帧，UI 只置原子请求标志。
+    GimbalServoController gimbalServo_;
+    std::deque<GimbalServoController::Frame> gimbalFrames_;
+    static constexpr size_t kMaxGimbalCalibFrames = 16;
+    std::atomic<bool> delayCalibToggleRequested_{false};
+    std::atomic<bool> delayCalibActiveMirror_{false};
+    bool gimbalLoggedNotCalibrated_ = false;
+    bool delayCalibWritebackPending_ = false;
+    double delayCalibWritebackLatencyMs_ = 0.0;
+    double delayCalibWritebackGainX_ = 0.0;
+    double delayCalibWritebackGainY_ = 0.0;
+
+    // ==== 严格对接：真实帧采集时间戳（曝光时间戳最佳可得值） ====
+    std::chrono::steady_clock::time_point lastDetectionCaptureTime_{};
+    bool hasDetectionCaptureTime_ = false;
+
     AlgorithmType lastAppliedAlgorithm_ = AlgorithmType::AdvancedPID;  // 上次应用的算法类型，用于检测算法切换
 
     std::chrono::steady_clock::time_point lastTickTime;
@@ -279,6 +302,10 @@ public:
     void setDetectionsWithFrameSize(const std::vector<Detection>& detections, int frameWidth, int frameHeight, int cropX, int cropY) override;
     void setDetectionsWithFrameSize(std::vector<Detection>&& detections, int frameWidth, int frameHeight, int cropX, int cropY) override;
 
+    // 严格对接执行器：返回真实执行回执（实际消耗 counts + 驱动层写入时刻）。
+    // 默认未实现的后端返回零回执；各后端用真实同步执行路径覆写。
+    virtual GimbalServoController::Receipt executeServoCounts(int dx, int dy);
+
     // AiMod PID 参数重建（init + setBase）。参数变化或首次进入 AiModPID 分支时调用。
     void rebuildAiModPid();
     void tick() override;
@@ -287,6 +314,12 @@ public:
     void setPidDataCallback(PidDataCallback callback) override;
     void setAimOrigin(float x, float y) override;
     void setInferenceTimeMs(float ms) override;
+    void setDetectionCaptureTime(std::chrono::steady_clock::time_point captureTime) override;
+    void requestDelayCalibrationToggle() override;
+    bool isDelayCalibrationActive() const override;
+    bool takeDelayCalibrationWriteback(double& latencyMs, double& gainX, double& gainY) override;
+    void setDelayCalibrationFrame(const uint8_t* bgr, int width, int height,
+                                  std::chrono::steady_clock::time_point captureTime) override;
 };
 
 #endif

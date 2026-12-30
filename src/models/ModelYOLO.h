@@ -23,6 +23,7 @@
 // 前向声明CUDA类型
 struct cudaGraphicsResource;
 typedef struct cudaGraphicsResource* cudaGraphicsResource_t;
+class TrtDirect;
 
 class ModelYOLO : public ModelBCHW, public IYoloModel {
 public:
@@ -33,6 +34,15 @@ public:
     void preprocessInput(const cv::Mat& input, float* outputBuffer);
     void setInputResolution(int resolution) override;
 
+    // Shared codec hooks for FydnnModel: keep one canonical layout decoder
+    // while allowing a non-ORT forward engine to supply the raw FP32 tensor.
+    void configureExternalCodec(int inputWidth, int inputHeight,
+                                const std::vector<std::vector<int64_t>>& outputShapes);
+    std::vector<float> preprocessForExternalBackend(const cv::Mat& input);
+    std::vector<Detection> decodeExternalOutput(const float* rawOutput,
+                                                const std::vector<int64_t>& outputShape,
+                                                const cv::Size& originalImageSize);
+
     std::vector<Detection> inference(const cv::Mat& input) override;
     std::future<std::vector<Detection>> asyncInference(const cv::Mat& input) override;
 
@@ -41,7 +51,7 @@ public:
                                                  int cropX, int cropY, int cropW, int cropH,
                                                  int originalWidth, int originalHeight,
                                                  InferenceLatency* outLatency = nullptr) override;
-    bool isGpuTextureSupported() const override { return cudaInteropInitialized_; }
+    bool isGpuTextureSupported() const override;
 
     // DML纹理直接推理
     std::vector<Detection> inferenceFromTextureDml(const DmlPreprocessedFrame& preprocessedFrame,
@@ -101,6 +111,8 @@ private:
     void resolveOutputLayout(const std::vector<int64_t>& outputShape, int& numBoxes, int& numElements) const;
     /** Detect channels-first vs box-major and numClasses from model output dims. */
     void detectOutputLayoutFromShape(const std::vector<int64_t>& shape);
+    /** Load class names from ONNX model metadata ("names") when present. */
+    void parseClassNamesFromMetadata();
 
     std::vector<Detection> postprocessYOLOv11(
         const float* rawOutput,
@@ -145,6 +157,10 @@ private:
     // DML预处理器初始化
     bool initializeDmlPreprocessor();
     void releaseDmlInterop();
+
+    // Direct TensorRT GPU texture path (engine loaded from disk, CUDA graph)
+    void initializeTrtDirect(const std::string& modelPath);
+    void releaseTrtDirect();
 
     Version version_;
     float confidenceThreshold_;
@@ -236,6 +252,9 @@ private:
     // === DML纹理共享 ===
     bool dmlInteropInitialized_;
     std::unique_ptr<DmlPreprocessor> dmlPreprocessor_;
+
+    // === Direct TensorRT texture path ===
+    std::unique_ptr<TrtDirect> trtDirect_;
     
     // === 延迟统计 ===
     LatencyStats latencyStats_;

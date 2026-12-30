@@ -1,10 +1,13 @@
 #include "ModelYOLO.h"
+#include "TrtDirect.h"
 #include <plugin-support.h>
 #include <onnxruntime_cxx_api.h>
 #include <algorithm>
 #include <cmath>
 #include <fstream>
 #include <numeric>
+#include <sstream>
+#include <map>
 
 // SIMD头文件
 #ifdef __AVX2__
@@ -181,6 +184,9 @@ ModelYOLO::~ModelYOLO() {
     
     // 释放DML互操作资源
     releaseDmlInterop();
+
+    // 释放直接TensorRT纹理链路资源
+    releaseTrtDirect();
     
     // 释放CUDA互操作资源
     releaseCudaInterop();
@@ -465,6 +471,9 @@ void ModelYOLO::loadModel(const std::string& modelPath, const std::string& useGP
                 obs_log(LOG_INFO, "[ModelYOLO] Using model actual input size: %dx%d", inputWidth_, inputHeight_);
             }
         }
+
+        // 读取 ONNX 内嵌类别名元数据（ Ultralytics 导出的 names={0:'body',...} ）
+        parseClassNamesFromMetadata();
         
         allocateTensorBuffers(inputDims_, outputDims_, outputTensorValues_, inputTensorValues_,
                               inputTensor_, outputTensor_);
@@ -481,6 +490,11 @@ void ModelYOLO::loadModel(const std::string& modelPath, const std::string& useGP
             obs_log(LOG_INFO, "[ModelYOLO] Model version (user): %d", static_cast<int>(version_));
             // Layout detection may override version_ (e.g. [1,6300,9]+heads → YOLOv5)
             detectOutputLayoutFromShape(outputDims_[0]);
+            // end2end 布局原先硬设 numClasses=80；现在如果有 metadata names 就按其类别数修正
+            if (end2endNmsOutput_ && !classNames_.empty()) {
+                numClasses_ = static_cast<int>(classNames_.size());
+                obs_log(LOG_INFO, "[ModelYOLO] end2end numClasses=%d from ONNX metadata names", numClasses_);
+            }
             obs_log(LOG_INFO, "[ModelYOLO] Model version (effective): %d", static_cast<int>(version_));
         }
         
@@ -495,10 +509,13 @@ void ModelYOLO::loadModel(const std::string& modelPath, const std::string& useGP
         if (isFp16Model_) {
             inputBufferFp16_.resize(inputBufferSize_);
         }
-        inputBuffer_.resize(inputBufferSize_);
         obs_log(LOG_INFO, "[ModelYOLO] Allocated input buffer size: %zu", inputBufferSize_);
         
         currentDevice_ = currentUseGPU;
+
+        // Direct TensorRT GPU texture path: pick up *_fp16.engine / *.engine
+        // that sits next to the ONNX model. Failure keeps the ORT path.
+        initializeTrtDirect(modelPath);
 
         // Pre-allocate host output buffer for postprocess
         if (!outputDims_.empty()) {
@@ -629,6 +646,79 @@ void ModelYOLO::preprocessInput(const cv::Mat& input, float* outputBuffer) {
             std::memcpy(outputBuffer + c * channelSize, channels[c].data, channelSize * sizeof(float));
         }
     }
+}
+
+void ModelYOLO::configureExternalCodec(int inputWidth, int inputHeight,
+                                       const std::vector<std::vector<int64_t>>& outputShapes)
+{
+    inputWidth_ = inputWidth;
+    inputHeight_ = inputHeight;
+    outputDims_ = outputShapes;
+    if (outputDims_.empty()) {
+        numClasses_ = 80;
+        outputChannelsFirst_ = true;
+        end2endNmsOutput_ = false;
+        obs_log(LOG_WARNING, "[ModelYOLO] External codec has no output shape");
+        return;
+    }
+    // Keep all physical heads here: raw YOLOv5 auxiliary heads are used by
+    // detectOutputLayoutFromShape to disambiguate v5 objectness from v8.
+    detectOutputLayoutFromShape(outputDims_[0]);
+    obs_log(LOG_INFO,
+            "[ModelYOLO] External codec configured: input=%dx%d primary=[%lld,%lld,%lld] nc=%d",
+            inputWidth_, inputHeight_,
+            outputDims_[0].size() > 0 ? (long long)outputDims_[0][0] : 0LL,
+            outputDims_[0].size() > 1 ? (long long)outputDims_[0][1] : 0LL,
+            outputDims_[0].size() > 2 ? (long long)outputDims_[0][2] : 0LL,
+            numClasses_);
+}
+
+std::vector<float> ModelYOLO::preprocessForExternalBackend(const cv::Mat& input)
+{
+    cv::Mat letterboxed;
+    letterbox(input, letterboxed);
+    std::vector<float> blob(static_cast<size_t>(3) * inputWidth_ * inputHeight_);
+    preprocessInput(letterboxed, blob.data());
+    return blob;
+}
+
+std::vector<Detection> ModelYOLO::decodeExternalOutput(const float* rawOutput,
+                                                        const std::vector<int64_t>& outputShape,
+                                                        const cv::Size& originalImageSize)
+{
+    if (!rawOutput || outputShape.size() < 3) {
+        obs_log(LOG_ERROR, "[ModelYOLO] External decoder: invalid raw output");
+        return {};
+    }
+    int numBoxes = 0, numElements = 0;
+    resolveOutputLayout(outputShape, numBoxes, numElements);
+    if (numBoxes <= 0 || numElements <= 0) {
+        obs_log(LOG_ERROR, "[ModelYOLO] External decoder: invalid layout boxes=%d elems=%d",
+                numBoxes, numElements);
+        return {};
+    }
+    if (!end2endNmsOutput_ && !outputChannelsFirst_ && numElements == 6 && numBoxes <= 1000) {
+        end2endNmsOutput_ = true;
+    }
+    // The raw tensor is already in fixed model-input coordinates. Recompute
+    // the same inverse mapping used by the ORT path from the original image.
+    LetterboxInfo info = calculateLetterboxParams(originalImageSize.width, originalImageSize.height,
+                                                   inputWidth_, inputHeight_);
+    try {
+        if (end2endNmsOutput_ && numElements == 6)
+            return postprocessEnd2End(rawOutput, numBoxes, info, originalImageSize);
+        switch (version_) {
+        case Version::YOLOv5:
+            return postprocessYOLOv5(rawOutput, numBoxes, numClasses_, info, originalImageSize);
+        case Version::YOLOv8:
+            return postprocessYOLOv8(rawOutput, numBoxes, numClasses_, info, originalImageSize);
+        case Version::YOLOv11:
+            return postprocessYOLOv11(rawOutput, numBoxes, numClasses_, info, originalImageSize);
+        }
+    } catch (const std::exception& e) {
+        obs_log(LOG_ERROR, "[ModelYOLO] External decoder exception: %s", e.what());
+    }
+    return {};
 }
 
 std::vector<Detection> ModelYOLO::inference(const cv::Mat& input) {
@@ -1663,6 +1753,104 @@ void ModelYOLO::xywhToxyxy(float cx, float cy, float w, float h,
     y2 = cy + h / 2.0f;
 }
 
+void ModelYOLO::parseClassNamesFromMetadata()
+{
+    classNames_.clear();
+    if (!session_)
+        return;
+
+    try {
+        Ort::AllocatorWithDefaultOptions allocator;
+        Ort::ModelMetadata metadata = session_->GetModelMetadata();
+        Ort::AllocatedStringPtr namesPtr = metadata.LookupCustomMetadataMapAllocated("names", allocator);
+        if (!namesPtr)
+            return;
+
+        std::string raw(namesPtr.get());
+        if (raw.empty())
+            return;
+
+        const auto trim = [](std::string s) {
+            const char *ws = " \t\r\n";
+            size_t b = s.find_first_not_of(ws);
+            if (b == std::string::npos)
+                return std::string();
+            size_t e = s.find_last_not_of(ws);
+            return s.substr(b, e - b + 1);
+        };
+
+        std::map<int, std::string> indexed;
+
+        // Ultralytics 导出格式: {0: 'body', 1: 'head', ...}
+        // 也兼容 {"0": "body"} / ['body','head'] / 0=body
+        size_t begin = raw.find('{');
+        size_t end = raw.rfind('}');
+        std::string body = (begin != std::string::npos && end != std::string::npos && end > begin)
+                               ? raw.substr(begin + 1, end - begin - 1)
+                               : raw;
+
+        std::vector<std::string> entries;
+        {
+            std::stringstream ss(body);
+            std::string item;
+            while (std::getline(ss, item, ','))
+                entries.push_back(item);
+        }
+
+        for (size_t i = 0; i < entries.size(); ++i) {
+            std::string e = trim(entries[i]);
+            if (e.empty())
+                continue;
+
+            std::string keyPart, valPart;
+            size_t colon = e.find(':');
+            if (colon != std::string::npos) {
+                keyPart = trim(e.substr(0, colon));
+                valPart = trim(e.substr(colon + 1));
+            } else {
+                size_t eq = e.find('=');
+                if (eq != std::string::npos) {
+                    keyPart = trim(e.substr(0, eq));
+                    valPart = trim(e.substr(eq + 1));
+                } else {
+                    // 列表形式: ['a','b'] -> 顺序索引
+                    keyPart = std::to_string(i);
+                    valPart = e;
+                }
+            }
+
+            keyPart.erase(std::remove_if(keyPart.begin(), keyPart.end(),
+                                         [](char c) { return c == '\'' || c == '"'; }),
+                          keyPart.end());
+            valPart.erase(std::remove_if(valPart.begin(), valPart.end(),
+                                         [](char c) { return c == '\'' || c == '"' || c == '[' || c == ']'; }),
+                          valPart.end());
+            valPart = trim(valPart);
+
+            int idx = -1;
+            try {
+                idx = std::stoi(keyPart);
+            } catch (...) {
+                continue;
+            }
+            if (idx >= 0 && !valPart.empty())
+                indexed[idx] = valPart;
+        }
+
+        if (!indexed.empty()) {
+            int maxIdx = indexed.rbegin()->first;
+            classNames_.resize(static_cast<size_t>(maxIdx + 1));
+            for (const auto &kv : indexed)
+                classNames_[static_cast<size_t>(kv.first)] = kv.second;
+            obs_log(LOG_INFO, "[ModelYOLO] Loaded %d class names from ONNX metadata",
+                    static_cast<int>(classNames_.size()));
+        }
+    } catch (const std::exception &e) {
+        obs_log(LOG_WARNING, "[ModelYOLO] No usable ONNX names metadata: %s", e.what());
+    } catch (...) {
+    }
+}
+
 void ModelYOLO::loadClassNames(const std::string& namesFile) {
     std::ifstream file(namesFile);
 
@@ -2011,10 +2199,105 @@ void ModelYOLO::releaseDmlInterop() {
     obs_log(LOG_INFO, "[ModelYOLO] Float preprocess path released");
 }
 
+bool ModelYOLO::isGpuTextureSupported() const {
+    return (trtDirect_ && trtDirect_->ready()) || cudaInteropInitialized_;
+}
+
+void ModelYOLO::releaseTrtDirect() {
+    if (trtDirect_) {
+        trtDirect_->shutdown();
+        trtDirect_.reset();
+    }
+}
+
+void ModelYOLO::initializeTrtDirect(const std::string& modelPath) {
+    releaseTrtDirect();
+#ifdef HAVE_TENSORRT_DIRECT
+    if (modelPath.empty()) return;
+    std::vector<std::string> candidates;
+    if (modelPath.size() > 7 &&
+        modelPath.compare(modelPath.size() - 7, 7, ".engine") == 0) {
+        candidates.push_back(modelPath);
+    } else {
+        const size_t slash = modelPath.find_last_of("\\/");
+        const std::string dir = (slash == std::string::npos) ? std::string()
+                                                            : modelPath.substr(0, slash + 1);
+        const std::string fileName = (slash == std::string::npos) ? modelPath
+                                                                 : modelPath.substr(slash + 1);
+        const size_t dot = fileName.find_last_of('.');
+        const std::string fileStem = (dot == std::string::npos) ? fileName
+                                                                 : fileName.substr(0, dot);
+        const std::string stem = dir + fileStem;
+        candidates.push_back(stem + "_fp16.engine");
+        candidates.push_back(stem + ".engine");
+        candidates.push_back(dir + "trt_cache\\" + fileStem + "_fp16.engine");
+        candidates.push_back(dir + "trt_cache\\" + fileStem + ".engine");
+    }
+    for (const auto& cand : candidates) {
+        {
+            std::ifstream probe(cand, std::ios::binary);
+            if (!probe.good()) continue;
+        }
+        auto td = std::make_unique<TrtDirect>();
+        if (!td->init(cand)) {
+            obs_log(LOG_WARNING, "[ModelYOLO] Direct TRT engine load failed (%s): %s",
+                    cand.c_str(), td->lastError().c_str());
+            if (td->lastError().find("nvinfer_10.dll") != std::string::npos) break;
+            continue;
+        }
+        if (td->inputWidth() != inputWidth_ || td->inputHeight() != inputHeight_) {
+            obs_log(LOG_WARNING,
+                    "[ModelYOLO] Engine input %dx%d != model input %dx%d, skipping %s",
+                    td->inputWidth(), td->inputHeight(), inputWidth_, inputHeight_, cand.c_str());
+            continue;
+        }
+        trtDirect_ = std::move(td);
+        obs_log(LOG_INFO, "[ModelYOLO] Direct TensorRT GPU texture path ready: %s", cand.c_str());
+        break;
+    }
+    if (!trtDirect_) {
+        obs_log(LOG_INFO,
+                "[ModelYOLO] No usable TensorRT engine beside %s (looked for *_fp16.engine / *.engine); direct GPU texture path disabled",
+                modelPath.c_str());
+    }
+#endif
+}
+
 std::vector<Detection> ModelYOLO::inferenceFromTexture(void* d3d11Texture,
                                                          int cropX, int cropY, int cropW, int cropH,
                                                          int originalWidth, int originalHeight,
                                                          InferenceLatency* outLatency) {
+#ifdef HAVE_TENSORRT_DIRECT
+    if (trtDirect_ && trtDirect_->ready()) {
+        if (!d3d11Texture || cropW <= 0 || cropH <= 0) return {};
+        const auto tStart = std::chrono::high_resolution_clock::now();
+        double gpuMs = 0.0;
+        const float* raw = trtDirect_->infer(d3d11Texture, originalWidth, originalHeight,
+                                             cropX, cropY, cropW, cropH, &gpuMs);
+        if (!raw) {
+            obs_log(LOG_WARNING, "[ModelYOLO] trtDirect infer failed: %s",
+                    trtDirect_->lastError().c_str());
+            return {};
+        }
+        const auto tPost = std::chrono::high_resolution_clock::now();
+        const LetterboxInfo lb = calculateLetterboxParams(cropW, cropH, inputWidth_, inputHeight_);
+        std::vector<Detection> detections = postprocessEnd2End(
+            raw, trtDirect_->outputRows(), lb, cv::Size(cropW, cropH));
+        const auto tEnd = std::chrono::high_resolution_clock::now();
+
+        InferenceLatency latency;
+        latency.isGpuPath = true;
+        latency.preprocessMs = 0.0; // fused into the captured GPU chain
+        latency.inferenceMs = gpuMs;
+        latency.gpuCopyMs = 0.0;    // small output D2H included in gpuMs
+        latency.postprocessMs =
+            std::chrono::duration<double, std::milli>(tEnd - tPost).count();
+        latency.totalMs = std::chrono::duration<double, std::milli>(tEnd - tStart).count();
+        latencyStats_.addSample(latency);
+        if (outLatency) *outLatency = latency;
+        return detections;
+    }
+#endif
 #ifdef HAVE_CUDA
     auto totalStartTime = std::chrono::high_resolution_clock::now();
     InferenceLatency latency;

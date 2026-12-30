@@ -349,6 +349,35 @@ if(WIN32)
   endif()
   # DirectML 闇€瑕?dxcore.lib (Windows涓婂鏁堥摼鎺ワ紝鍥犱负onnxruntime鍙兘鍖呭惈DML浠ｇ爜)
   target_link_libraries(${CMAKE_PROJECT_NAME} PRIVATE dxcore setupapi hid)
+
+  # Direct TensorRT GPU-texture path (D3D11 texture → CUDA interop → TensorRT
+  # + CUDA Graph). Header/lib from TensorRT-10.9.0.34 (links nvinfer_10.lib,
+  # delay-loaded nvinfer_10.dll). Only enabled when NvInfer.h is available.
+  set(TRT_ROOT "" CACHE PATH "TensorRT root directory (include/ + lib/)")
+  if(TRT_ROOT STREQUAL "")
+    if(EXISTS "${CMAKE_SOURCE_DIR}/TensorRT-10.9.0.34/include/NvInfer.h")
+      set(TRT_ROOT "${CMAKE_SOURCE_DIR}/TensorRT-10.9.0.34")
+    elseif(EXISTS "${CMAKE_SOURCE_DIR}/TensorRT-minimal/include/NvInfer.h")
+      set(TRT_ROOT "${CMAKE_SOURCE_DIR}/TensorRT-minimal")
+    endif()
+  endif()
+  set(_trt_include_dir "${TRT_ROOT}/include")
+  set(_trt_lib_dir "${TRT_ROOT}/lib")
+  if(NOT EXISTS "${_trt_lib_dir}/nvinfer_10.lib" AND EXISTS "${CMAKE_SOURCE_DIR}/TensorRT-10.9.0.34/lib/nvinfer_10.lib")
+    set(_trt_lib_dir "${CMAKE_SOURCE_DIR}/TensorRT-10.9.0.34/lib")
+  endif()
+  if(EXISTS "${_trt_include_dir}/NvInfer.h" AND EXISTS "${_trt_lib_dir}/nvinfer_10.lib")
+    target_compile_definitions(${CMAKE_PROJECT_NAME} PRIVATE HAVE_TENSORRT_DIRECT)
+    target_include_directories(${CMAKE_PROJECT_NAME} PRIVATE "${_trt_include_dir}")
+    target_link_libraries(${CMAKE_PROJECT_NAME} PRIVATE "${_trt_lib_dir}/nvinfer_10.lib")
+    if(MSVC)
+      target_link_options(${CMAKE_PROJECT_NAME} PRIVATE "/DELAYLOAD:nvinfer_10.dll")
+      target_link_libraries(${CMAKE_PROJECT_NAME} PRIVATE delayimp)
+    endif()
+    message(STATUS "Direct TensorRT path enabled: include=${_trt_include_dir} lib=${_trt_lib_dir}")
+  else()
+    message(STATUS "Direct TensorRT path disabled (NvInfer.h / nvinfer_10.lib not found)")
+  endif()
 endif()
 
 target_sources(
@@ -369,6 +398,11 @@ if(WIN32)
   target_sources(
     ${CMAKE_PROJECT_NAME}
     PRIVATE
+      src/models/FydnnModel.cpp
+      src/models/TrtDirect.cpp
+src/DelayCompensator.cpp
+src/GlobalMotionProbe.cpp
+src/GimbalServoController.cpp
       src/AbstractMouseController.cpp
       src/MouseController.cpp
       src/MAKCUMouseController.cpp

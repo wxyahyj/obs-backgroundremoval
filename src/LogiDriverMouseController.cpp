@@ -49,6 +49,37 @@ void LogiDriverMouseController::moveMouse(int dx, int dy)
     }
 }
 
+GimbalServoController::Receipt LogiDriverMouseController::executeServoCounts(int dx, int dy)
+{
+    GimbalServoController::Receipt receipt;
+    if (dx == 0 && dy == 0) {
+        return receipt;
+    }
+    if (!ensureConnected()) {
+        return receipt;
+    }
+    // 单条 HID 报告的实际可执行范围：LGS 为 ±127，其余驱动为 ±32767。
+    // 超出部分不拆分，按本帧真实写入的饱和值回报，余量留给后续 tick 重新计算。
+    // logi_driver.cpp 内部 DRIVER_TYPE_LGS == 1，与 clamp_max() 保持一致。
+    const int maxv = (get_driver_type() == 1) ? 127 : 32767;
+    const int ex = dx > maxv ? maxv : (dx < -maxv ? -maxv : dx);
+    const int ey = dy > maxv ? maxv : (dy < -maxv ? -maxv : dy);
+    if (ex == 0 && ey == 0) {
+        return receipt;
+    }
+    const bool ok = moveR(ex, ey) != 0;
+    const auto writeTime = GimbalServoController::Clock::now();
+    if (ok) {
+        receipt.executedX = ex;
+        receipt.executedY = ey;
+        receipt.writeTime = writeTime;
+    } else {
+        deviceConnected = false;
+        obs_log(LOG_WARNING, "[LogiDriver] servo moveR failed (req %d,%d; sat %d,%d)", dx, dy, ex, ey);
+    }
+    return receipt;
+}
+
 void LogiDriverMouseController::performClickDown()
 {
     if (!ensureConnected()) return;

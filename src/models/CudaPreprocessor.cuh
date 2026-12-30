@@ -59,6 +59,17 @@ bool cudaLetterboxAndPreprocessWithParamsCrop(
     cudaStream_t stream
 );
 
+// Graph-capture friendly: caller owns the surface object (created before
+// cudaStreamBeginCapture, destroyed after cudaStreamEndCapture).
+bool cudaLetterboxAndPreprocessWithParamsCropSurface(
+    cudaSurfaceObject_t srcSurface,
+    float* dstBuffer,
+    const LetterboxParams& params,
+    int cropX,
+    int cropY,
+    cudaStream_t stream
+);
+
 // Device-pointer BGRA letterbox (srcBGRA must already be on device).
 bool cudaPreprocessBGRA(
     const unsigned char* srcBGRA,

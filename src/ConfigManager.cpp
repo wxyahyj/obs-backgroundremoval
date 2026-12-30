@@ -157,7 +157,14 @@ nlohmann::json ConfigManager::configToJson(const ExtendedMouseControllerConfig& 
     j["screenOffsetY"] = config.screenOffsetY;
     j["screenWidth"] = config.screenWidth;
     j["screenHeight"] = config.screenHeight;
-    j["algorithmType"] = static_cast<int>(config.algorithmType);
+    j["algorithmType"] = (config.algorithmType == AlgorithmType::DelayCompensator)
+        ? 10 : static_cast<int>(config.algorithmType);
+    j["delayLatencyMs"] = config.delayLatencyMs;
+    j["delayPixelsPerCountX"] = config.delayPixelsPerCountX;
+    j["delayPixelsPerCountY"] = config.delayPixelsPerCountY;
+    j["delayResponseAlpha"] = config.delayResponseAlpha;
+    j["delayCompensationStrength"] = config.delayCompensationStrength;
+    j["delaySoftStartRate"] = config.delaySoftStartRate;
     j["pidPMin"] = config.pidPMin;
     j["pidPMax"] = config.pidPMax;
     j["pidPSlope"] = config.pidPSlope;
@@ -232,11 +239,18 @@ bool ConfigManager::jsonToConfig(const nlohmann::json& j, ExtendedMouseControlle
         if (j.contains("algorithmType")) {
             // 旧值迁移: 精简前 0=Advanced 1=External 2=Adaptive 3=AiMod, 现只有 0=Advanced 1=AiMod
             int a = j["algorithmType"].get<int>();
-            // 旧 3(AiMod) → 新 1(AiMod); 旧 0/1/2 → 新 0(Advanced)
-            if (a == 3) a = 1;
+            // 旧 3(AiMod) → 新 1(AiMod); 新 10(DelayCompensator) → 枚举 2; 旧 0/1/2 → 新 0(Advanced)
+            if (a == 10) a = 2;
+            else if (a == 3) a = 1;
             else if (a < 0 || a > 1) a = 0;
             config.algorithmType = static_cast<AlgorithmType>(a);
         }
+        if (j.contains("delayLatencyMs")) config.delayLatencyMs = j["delayLatencyMs"].get<float>();
+        if (j.contains("delayPixelsPerCountX")) config.delayPixelsPerCountX = j["delayPixelsPerCountX"].get<float>();
+        if (j.contains("delayPixelsPerCountY")) config.delayPixelsPerCountY = j["delayPixelsPerCountY"].get<float>();
+        if (j.contains("delayResponseAlpha")) config.delayResponseAlpha = j["delayResponseAlpha"].get<float>();
+        if (j.contains("delayCompensationStrength")) config.delayCompensationStrength = j["delayCompensationStrength"].get<float>();
+        if (j.contains("delaySoftStartRate")) config.delaySoftStartRate = j["delaySoftStartRate"].get<float>();
         if (j.contains("pidPMin")) config.pidPMin = j["pidPMin"].get<float>();
         if (j.contains("pidPMax")) config.pidPMax = j["pidPMax"].get<float>();
         if (j.contains("pidPSlope")) config.pidPSlope = j["pidPSlope"].get<float>();

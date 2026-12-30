@@ -125,6 +125,40 @@ void MAKCUMouseController::moveMouse(int dx, int dy)
     }
 }
 
+GimbalServoController::Receipt MAKCUMouseController::executeServoCounts(int dx, int dy)
+{
+    GimbalServoController::Receipt receipt;
+    if (dx == 0 && dy == 0) {
+        return receipt;
+    }
+    if (!connected_.load(std::memory_order_acquire) || !device_.isConnected()) {
+        moveFailCount_++;
+        return receipt;
+    }
+    try {
+        // 同步串口写入：mouseMove 返回 true 表示固件指令已整条写入并 flush。
+        // 只有成功返回才回报实际下发的整数 counts；时间戳取写入调用返回后的驱动层时刻。
+        const bool ok = device_.mouseMove(dx, dy);
+        const auto writeTime = GimbalServoController::Clock::now();
+        if (ok) {
+            receipt.executedX = dx;
+            receipt.executedY = dy;
+            receipt.writeTime = writeTime;
+            moveCount_++;
+        } else {
+            moveFailCount_++;
+            if (moveFailCount_ % 60 == 1) {
+                obs_log(LOG_ERROR, "[MAKCU] servo mouseMove failed (dx=%d dy=%d), fail=%d",
+                        dx, dy, moveFailCount_);
+            }
+        }
+    } catch (const std::exception &e) {
+        obs_log(LOG_ERROR, "[MAKCU] servo mouseMove exception: %s", e.what());
+        connected_.store(false);
+    }
+    return receipt;
+}
+
 void MAKCUMouseController::performClickDown()
 {
     if (!connected_.load(std::memory_order_acquire)) {

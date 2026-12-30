@@ -5,6 +5,7 @@
 
 #include "AbstractMouseController.hpp"
 #include <string>
+#include <chrono>
 
 // UU Remote gvInput HID driver controller
 class GvInputMouseController : public AbstractMouseController {
@@ -12,6 +13,8 @@ private:
     HANDLE hDevice;
     bool deviceConnected;
     std::wstring devicePath;
+    std::chrono::steady_clock::time_point lastOpenAttempt_{};
+    bool openAttemptedOnce = false;
 
     bool openDevice();
     void closeDevice();
@@ -25,6 +28,7 @@ public:
 
 protected:
     void moveMouse(int dx, int dy) override;
+    GimbalServoController::Receipt executeServoCounts(int dx, int dy) override;
     void performClickDown() override;
     void performClickUp() override;
     bool checkFiring() override;
@@ -39,6 +43,8 @@ private:
     std::wstring devicePath;
     int reportSize;
     WORD reportMagic;
+    std::chrono::steady_clock::time_point lastOpenAttempt_{};
+    bool openAttemptedOnce = false;
 
     bool openDevice();
     void closeDevice();
@@ -52,6 +58,7 @@ public:
 
 protected:
     void moveMouse(int dx, int dy) override;
+    GimbalServoController::Receipt executeServoCounts(int dx, int dy) override;
     void performClickDown() override;
     void performClickUp() override;
     bool checkFiring() override;

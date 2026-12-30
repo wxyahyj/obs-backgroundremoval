@@ -28,6 +28,10 @@ bool detectNtdllHooks(void);
  * 返回恢复数量。 */
 int restoreNtdllStubs(void);
 
+/* syscall stub 是否已由 init() 初始化 (SSN/SyscallAddr 非零)。
+ * anticeat 设备探针在 init 前调用会拿到无效 SSN, 必须先查此标志。 */
+bool isReady(void);
+
 } // namespace Syscall
 #endif /* __cplusplus */
 

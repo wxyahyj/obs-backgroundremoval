@@ -37,6 +37,9 @@
 
 #include <plugin-support.h>
 #include "models/ModelYOLO.h"
+#ifdef _WIN32
+#include "models/FydnnModel.h"
+#endif
 #include "models/IYoloModel.h"
 #include "models/Detection.h"
 #include "HungarianAlgorithm.hpp"
@@ -119,6 +122,7 @@ struct yolo_detector_filter : public filter_data, public std::enable_shared_from
 	float detectionSmoothingAlpha = 0.3f;
 
 	std::string modelPath;
+	std::string inferenceBackend = "onnxruntime";
 	int inputResolution;
 	float confidenceThreshold;
 	float nmsThreshold;
@@ -221,6 +225,8 @@ std::atomic<int> framesSubmitted{0};
 			int64_t timestampMs = 0;
 			// 帧采集时刻（steady ms）：检测年龄 = now - grabbedMs
 			int64_t grabbedMs = 0;
+			// 帧采集时间戳（steady_clock）：DelayCompensator 的真实采集时间来源
+			std::chrono::steady_clock::time_point captureTime{};
 			// Monotonic generation so consumers can detect "new result"
 			uint64_t generation = 0;
 		};
@@ -241,6 +247,8 @@ std::atomic<int> framesSubmitted{0};
 	int64_t lastDetectionAgeMs = 0;    // 检测年龄：采集→消费（含排队+推理+帧间隔）
 	// 帧采集时刻（steady ms），随四缓冲记录，推理结果消费时算检测年龄
 	int64_t inputGrabbedMs[BUFFER_COUNT] = {0};
+	// 帧采集时间戳（steady_clock），随四缓冲记录
+	std::chrono::steady_clock::time_point inputCaptureTime[BUFFER_COUNT]{};
 
 	gs_effect_t *solidEffect;
 
@@ -259,19 +267,25 @@ std::atomic<int> framesSubmitted{0};
 	DmlPreprocessor dmlPreprocessor;
 	std::atomic<int> dmlFallbackFrames{0};
 
-	// CUDA/TRT D3D11 texture slots (render writes pointer+ROI, inference consumes)
-	struct CudaTexSlot {
-		void* d3d11Tex = nullptr; // ID3D11Texture2D* from gs_texture_get_obj
-		int cropX = 0, cropY = 0, cropW = 0, cropH = 0;
-		int fullW = 0, fullH = 0;
-		int64_t timestamp = 0;
-		bool valid = false;
+	// Direct TensorRT result handoff: render thread runs the GPU texture
+	// inference inside obs_enter_graphics, inference thread applies tracking
+	// and publishes the result (same downstream path as regular inference).
+	struct TrtDirectResult {
+		std::vector<Detection> detections;
+		int fullWidth = 0, fullHeight = 0;
+		int cropX = 0, cropY = 0, cropWidth = 0, cropHeight = 0;
+		int64_t grabbedMs = 0;
+		std::chrono::steady_clock::time_point captureTime{};
+		double totalMs = 0.0;
 	};
-	CudaTexSlot cudaTexSlots[2];
-	std::atomic<int> cudaWriteIdx{0};
-	std::atomic<int> cudaReadyIdx{-1};
-	std::atomic<int> cudaDirectFrames{0};
-	std::atomic<int> cudaFallbackFrames{0};
+	TrtDirectResult trtDirectLatest;
+	std::mutex trtDirectMutex;
+	std::atomic<uint64_t> trtDirectSeq{0};
+	std::atomic<uint64_t> trtDirectConsumedSeq{0};
+	std::atomic<int64_t> trtDirectFrames{0};
+	std::atomic<int64_t> trtDirectFailures{0};
+	std::vector<double> trtDirectLatencySamples; // render thread only
+	bool trtDirectFirstLogged = false;           // render thread only
 #endif
 
 	
@@ -317,6 +331,7 @@ std::atomic<int> framesSubmitted{0};
 	HWND floatingWindowHandle;
 	std::mutex floatingWindowMutex;
 	cv::Mat floatingWindowFrame;
+	cv::Mat floatingCaptureBuf;
 	bool showTrackIdInFloatingWindow;
 
 		// PID调试数据
@@ -664,6 +679,13 @@ useDerivativePredictor = false;
 	float externalKiRate;
 	float externalKiDeadband;
 
+	// 云台视觉伺服 (DelayCompensator) 参数
+	float delayLatencyMs = 12.0f;
+	float delayPixelsPerCountX = 0.55f;
+	float delayPixelsPerCountY = 0.55f;
+	float delayResponseAlpha = 1.0f;
+	float delayCompensationStrength = 1.0f;
+	float delaySoftStartRate = 1.0f;
 
 
 	// 自适应PID控制器全局参数
@@ -699,6 +721,7 @@ useDerivativePredictor = false;
 	CrosshairDetector crosshairDetector;
 	CrosshairDetectorConfig crosshairConfig;
 	cv::Mat crosshairFrameBuf;
+	cv::Mat crosshairTickFrame;
 	std::mutex crosshairFrameMutex;
 	bool crosshairNeedsPick = false;
 	float crosshairPixelX = -1.0f, crosshairPixelY = -1.0f;
@@ -723,6 +746,17 @@ useDerivativePredictor = false;
 	// 让 controller 感知真实检测新鲜度 (双机低检测帧率下输出衰减防振荡).
 	uint64_t lastControllerDetectionsGeneration_ = 0;
 	bool controllerDetectionsEmpty_ = true;
+	int lastControllerConfigIndex_ = -1;
+	std::chrono::steady_clock::time_point lastConsumedCaptureTime_{};
+
+	// 云台视觉伺服 GmcProbe 标定帧中转（video_render 写紧凑 BGR crop，video_tick 交给控制器）
+	std::mutex delayCalibFrameMutex;
+	cv::Mat delayCalibFrameBgr;
+	std::chrono::steady_clock::time_point delayCalibCaptureTime{};
+	uint64_t delayCalibFrameSeq = 0;
+	uint64_t delayCalibFrameSentSeq = 0;
+	std::atomic<bool> delayCalibActive{false};
+	std::atomic<bool> delayCalibToggleRequested{false};
 
 	~yolo_detector_filter() {
 		obs_log(LOG_INFO, "YOLO detector filter destructor called");
@@ -731,7 +765,8 @@ useDerivativePredictor = false;
 
 // UDP 直收 (实现见文件后半):
 bool publishFrameToInference(yolo_detector_filter *filter, const cv::Mat &frame, int width, int height,
-			     int frameCropX, int frameCropY, int frameCropWidth, int frameCropHeight);
+			     int frameCropX, int frameCropY, int frameCropWidth, int frameCropHeight,
+			     std::chrono::steady_clock::time_point captureTime = {});
 void startUdpReceiver(yolo_detector_filter *filter);
 void startNdiReceiver(yolo_detector_filter *filter);
 void drawDetectionsOnFloatingFrame(yolo_detector_filter *filter);
@@ -745,6 +780,8 @@ static void exportCoordinatesToFile(yolo_detector_filter *filter, uint32_t frame
 static bool toggleInference(obs_properties_t *props, obs_property_t *property, void *data);
 static bool refreshStats(obs_properties_t *props, obs_property_t *property, void *data);
 static bool testMAKCUConnection(obs_properties_t *props, obs_property_t *property, void *data);
+static bool autoCenterRegion(obs_properties_t *props, obs_property_t *property, void *data);
+static bool delayCalibrationButton(obs_properties_t *props, obs_property_t *property, void *data);
 #ifdef _WIN32
 static bool saveConfigCallback(obs_properties_t *props, obs_property_t *property, void *data);
 static bool loadConfigCallback(obs_properties_t *props, obs_property_t *property, void *data);
@@ -794,6 +831,7 @@ static bool onConfigChanged(obs_properties_t *props, obs_property_t *property, o
 static void setConfigPropertiesVisible(obs_properties_t *props, int configIndex, bool visible);
 static void setBezierMovementPropertiesVisible(obs_properties_t *props, int configIndex, bool visible);
 static void setPredictorPropertiesVisible(obs_properties_t *props, int configIndex, bool visible);
+static void setReceiverPropertiesVisible(obs_properties_t *props, bool visible);
 
 obs_properties_t *yolo_detector_filter_properties(void *data)
 {
@@ -802,8 +840,19 @@ obs_properties_t *yolo_detector_filter_properties(void *data)
 	obs_property_t *toggleBtn = obs_properties_add_button(props, "toggle_inference", obs_module_text("ToggleInference"), toggleInference);
 	obs_properties_add_text(props, "inference_status", obs_module_text("InferenceStatus"), OBS_TEXT_INFO);
 
-	// ---- UDP 直收通道 (绕过 OBS 渲染管线, 直接喂推理队列) ----
-	obs_properties_add_group(props, "udp_receiver_group", "UDP 直收通道", OBS_GROUP_NORMAL, nullptr);
+	obs_property_t *pageList = obs_properties_add_list(props, "settings_page", "设置页面", OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_INT);
+	obs_property_list_add_int(pageList, "模型与检测", 0);
+	obs_property_list_add_int(pageList, "视觉与区域", 1);
+	obs_property_list_add_int(pageList, "鼠标控制 - 基础", 2);
+	obs_property_list_add_int(pageList, "鼠标控制 - PID参数", 3);
+	obs_property_list_add_int(pageList, "鼠标控制 - 扳机", 4);
+	obs_property_list_add_int(pageList, "追踪与高级", 5);
+	obs_property_list_add_int(pageList, "预测与滤波", 6);
+	obs_property_list_add_int(pageList, "准星检测", 7);
+	obs_property_list_add_int(pageList, "画面直收 (UDP/NDI)", 8);
+	obs_property_set_modified_callback(pageList, onPageChanged);
+
+	// ---- 画面直收通道: UDP / NDI 独立分页 (页面8), 不暴露在其它页面 ----
 	obs_property_t *udpEnabledProp = obs_properties_add_bool(props, "udp_enabled", "启用 UDP 直收 (绕过 OBS 渲染)");
 	obs_property_set_long_description(udpEnabledProp,
 		"直接接收 UDP MPEG-TS(H.264) 画面喂给检测器, 不经过 OBS 渲染管线, 降低延迟。"
@@ -836,8 +885,6 @@ obs_properties_t *yolo_detector_filter_properties(void *data)
 			}
 		}
 	}
-
-	obs_properties_add_group(props, "ndi_receiver_group", "NDI 直收通道 (双机作战)", OBS_GROUP_NORMAL, nullptr);
 	{
 		obs_property_t *ndiEnabledProp = obs_properties_add_bool(
 			props, "ndi_enabled",
@@ -853,14 +900,12 @@ obs_properties_t *yolo_detector_filter_properties(void *data)
 		obs_property_set_enabled(ndiEnabledProp, false);
 #endif
 	}
-
 	obs_property_t *ndiSourceProp = obs_properties_add_text(
 		props, "ndi_source_name", "NDI 源名 (留空=自动连第一个)", OBS_TEXT_DEFAULT);
 	obs_property_set_long_description(ndiSourceProp,
 		"填主机 NDI 输出的名字, 例如 \"DESKTOP-ABC (Screen Capture)\"。\n"
 		"留空则自动连接发现到的第一个源。\n"
 		"改完源名需要重新触发一次设置保存才会重连。");
-
 	obs_property_t *ndiStatusProp = obs_properties_add_text(props, "ndi_status", "NDI 状态", OBS_TEXT_INFO);
 	{
 		if (data) {
@@ -892,20 +937,18 @@ obs_properties_t *yolo_detector_filter_properties(void *data)
 		}
 	}
 
-	obs_property_t *pageList = obs_properties_add_list(props, "settings_page", "设置页面", OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_INT);
-	obs_property_list_add_int(pageList, "模型与检测", 0);
-	obs_property_list_add_int(pageList, "视觉与区域", 1);
-	obs_property_list_add_int(pageList, "鼠标控制 - 基础", 2);
-	obs_property_list_add_int(pageList, "鼠标控制 - PID参数", 3);
-	obs_property_list_add_int(pageList, "鼠标控制 - 扳机", 4);
-	obs_property_list_add_int(pageList, "追踪与高级", 5);
-	obs_property_list_add_int(pageList, "预测与滤波", 6);
-	obs_property_list_add_int(pageList, "准星检测", 7);
-	obs_property_set_modified_callback(pageList, onPageChanged);
-
 	obs_properties_add_group(props, "model_group", obs_module_text("ModelConfiguration"), OBS_GROUP_NORMAL, nullptr);
-	obs_property_t *modelPathProp = obs_properties_add_path(props, "model_path", obs_module_text("ModelPath"), OBS_PATH_FILE, "ONNX Models (*.onnx)", nullptr);
-	obs_property_set_long_description(modelPathProp, "选择YOLO ONNX模型文件路径");
+	obs_property_t *inferenceBackendProp = obs_properties_add_list(props, "inference_backend", "推理后端", OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_STRING);
+	obs_property_list_add_string(inferenceBackendProp, "ONNX Runtime（默认）", "onnxruntime");
+#ifdef _WIN32
+	obs_property_list_add_string(inferenceBackendProp, "fydnn Vulkan（实验，需 .fymf）", "fydnn");
+#endif
+	obs_property_set_long_description(inferenceBackendProp,
+		"默认 ONNX Runtime 路径不变。fydnn 为可选实验后端：先用工具 onnx2fymf.exe 把 ONNX 转成 .fymf；"
+		"仅支持 Vulkan，不接受 CPU 回退，也不支持 GPU 纹理直推；失败时请切回 ONNX Runtime。");
+	obs_property_set_modified_callback(inferenceBackendProp, onConfigChanged);
+	obs_property_t *modelPathProp = obs_properties_add_path(props, "model_path", obs_module_text("ModelPath"), OBS_PATH_FILE, "Model files (*.onnx *.fymf)", nullptr);
+	obs_property_set_long_description(modelPathProp, "选择YOLO模型文件：ONNX Runtime 使用 .onnx，fydnn 实验后端使用转换后的 .fymf");
 	obs_property_t *modelVersion = obs_properties_add_list(props, "model_version", obs_module_text("ModelVersion"), OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_INT);
 	obs_property_list_add_int(modelVersion, "YOLOv5", static_cast<int>(IYoloModel::Version::YOLOv5));
 	obs_property_list_add_int(modelVersion, "YOLOv8", static_cast<int>(IYoloModel::Version::YOLOv8));
@@ -954,9 +997,29 @@ obs_properties_t *yolo_detector_filter_properties(void *data)
 	obs_property_set_long_description(nmsThresholdProp, "NMS非极大值抑制阈值，用于去除重叠框");
 	obs_property_t *targetClass = obs_properties_add_list(props, "target_class", obs_module_text("TargetClass"), OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_INT);
 	obs_property_list_add_int(targetClass, obs_module_text("AllClasses"), -1);
-	obs_property_set_long_description(targetClass, "要检测的目标类别");
+	// 用当前已加载模型内嵌的类别名动态填充下拉框（如 body/head/敌人）
+	{
+		std::vector<std::string> modelClassNames;
+		if (data) {
+			auto *ptr = static_cast<std::shared_ptr<yolo_detector_filter> *>(data);
+			if (ptr && *ptr) {
+				auto &tf = *ptr;
+				std::lock_guard<std::mutex> lock(tf->yoloModelMutex);
+				if (tf->yoloModel)
+					modelClassNames = tf->yoloModel->getClassNames();
+			}
+		}
+		for (size_t i = 0; i < modelClassNames.size(); ++i) {
+			std::string label = std::to_string(i) + " - " + modelClassNames[i];
+			obs_property_list_add_int(targetClass, label.c_str(), static_cast<int>(i));
+		}
+		char desc[512];
+		snprintf(desc, sizeof(desc), "要检测的目标类别（模型共 %zu 类，可填名称或序号）", modelClassNames.size());
+		obs_property_set_long_description(targetClass, desc);
+	}
 	obs_property_t *targetClassesTextProp = obs_properties_add_text(props, "target_classes_text", "目标类别(多个用逗号分隔)", OBS_TEXT_DEFAULT);
-	obs_property_set_long_description(targetClassesTextProp, "指定多个目标类别，用逗号分隔（如：0,1,2）");
+	obs_property_set_long_description(targetClassesTextProp,
+		"指定多个目标类别，用逗号分隔。支持序号或模型内类别名（如：0,1,2 或 body,head,敌人）");
 	obs_property_t *inferenceIntervalProp = obs_properties_add_int_slider(props, "inference_interval_frames", obs_module_text("InferenceIntervalFrames"), 0, 10, 1);
 	obs_property_set_long_description(inferenceIntervalProp, "每隔多少帧进行一次推理，0表示每帧都推理");
 
@@ -981,6 +1044,8 @@ obs_properties_t *yolo_detector_filter_properties(void *data)
 	obs_property_set_long_description(regionWidthProp, "检测区域宽度");
 	obs_property_t *regionHeightProp = obs_properties_add_int(props, "region_height", obs_module_text("RegionHeight"), 1, 2160, 1);
 	obs_property_set_long_description(regionHeightProp, "检测区域高度");
+	obs_property_t *regionAutoCenterProp = obs_properties_add_button(props, "region_auto_center", "自动居中 (按屏幕分辨率)", autoCenterRegion);
+	obs_property_set_long_description(regionAutoCenterProp, "保持当前区域宽高不变，按屏幕分辨率计算区域X/Y使区域居中");
 
 	obs_properties_add_group(props, "advanced_group", obs_module_text("AdvancedConfiguration"), OBS_GROUP_NORMAL, nullptr);
 	obs_property_t *exportCoordinatesProp = obs_properties_add_bool(props, "export_coordinates", obs_module_text("ExportCoordinates"));
@@ -1471,12 +1536,31 @@ obs_properties_t *yolo_detector_filter_properties(void *data)
 	obs_property_t *algorithmTypeList = obs_properties_add_list(props, "algorithm_type_global", "控制算法", OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_INT);
 	obs_property_list_add_int(algorithmTypeList, "高级PID (动态P增益+卡尔曼级联)", 0);
 	obs_property_list_add_int(algorithmTypeList, "AiMod PID (双卡尔曼+atan2限幅)", 1);
+	obs_property_list_add_int(algorithmTypeList, "云台视觉伺服 (DelayCompensator)", 10);
 	obs_property_set_long_description(algorithmTypeList,
-		"选择控制算法（与独立版对齐, 仅保留两个）："
+		"选择控制算法："
 		"高级PID —— 动态P增益(按距离调节) + 自适应D + 卡尔曼输出级联, 响应快、跟随紧；"
-		"AiMod PID —— 双卡尔曼 + atan2限幅 + kp/ki积分自适应, 参数复用下方『卡尔曼PID配置』组(Kp 默认 25/30)。"
-		"两者的滤波与预测器在页面6『预测与滤波』中配置。");
+		"AiMod PID —— 双卡尔曼 + atan2限幅 + kp/ki积分自适应, 参数复用下方『卡尔曼PID配置』组(Kp 默认 25/30)；"
+		"云台视觉伺服 —— DelayCompensator 两轴独立闭环, 负责延迟补偿与速度前馈, 输出整数 counts 驱动执行器。"
+		"前两者的滤波与预测器在页面6『预测与滤波』中配置。");
 	obs_property_set_modified_callback(algorithmTypeList, onConfigChanged);
+
+	// 云台视觉伺服 (DelayCompensator) 参数组
+	obs_properties_t *delayServoProps = obs_properties_create();
+	obs_property_t *delayLatencyProp = obs_properties_add_float_slider(delayServoProps, "delay_latency_ms", "链路延迟 (ms)", 0.1f, 150.0f, 0.1f);
+	obs_property_set_long_description(delayLatencyProp, "GmcProbe 实测链路延迟(ms)。内部自动乘 1.15 安全系数，并参与双轴在线自校准（上限 150ms）");
+	obs_property_t *delayPpcXProp = obs_properties_add_float_slider(delayServoProps, "delay_ppc_x", "X轴 像素/计数", 0.01f, 20.0f, 0.01f);
+	obs_property_set_long_description(delayPpcXProp, "X轴单位驱动计数对应的画面像素移动量 (GmcProbe gainX)");
+	obs_property_t *delayPpcYProp = obs_properties_add_float_slider(delayServoProps, "delay_ppc_y", "Y轴 像素/计数", 0.01f, 20.0f, 0.01f);
+	obs_property_set_long_description(delayPpcYProp, "Y轴单位驱动计数对应的画面像素移动量 (GmcProbe gainY)");
+	obs_property_t *delayAlphaProp = obs_properties_add_float_slider(delayServoProps, "delay_response_alpha", "比例响应增益", 0.05f, 5.0f, 0.01f);
+	obs_property_set_long_description(delayAlphaProp, "DelayCompensator responseAlpha：比例响应增益，默认 1.0");
+	obs_property_t *delayCompProp = obs_properties_add_float_slider(delayServoProps, "delay_compensation_strength", "速度前馈强度", 0.0f, 5.0f, 0.01f);
+	obs_property_set_long_description(delayCompProp, "DelayCompensator compensationStrength：前馈速度预判强度，0=关闭，默认 1.0");
+	obs_property_t *delaySoftProp = obs_properties_add_float_slider(delayServoProps, "delay_soft_start_rate", "软启动平滑率", 0.05f, 5.0f, 0.01f);
+	obs_property_set_long_description(delaySoftProp, "DelayCompensator softStartRate：闭环启动软启动平滑率，1=全速，默认 1.0");
+	obs_properties_add_button(delayServoProps, "delay_calibration_btn", "启动/停止 GmcProbe 标定（点击后 5 秒开始，脉冲 40 counts × 6 轮）", delayCalibrationButton);
+	obs_properties_add_group(props, "delay_servo_group", "云台视觉伺服 (DelayCompensator)", OBS_GROUP_NORMAL, delayServoProps);
 	
 	// 专业PID参数组
 	obs_properties_add_group(props, "external_pid_group", "卡尔曼PID配置 (专业PID / AiModPID 共用)", OBS_GROUP_NORMAL, nullptr);
@@ -1735,6 +1819,11 @@ obs_properties_t *yolo_detector_filter_properties(void *data)
 
 	// OBS 打开属性时不一定触发 onPageChanged：默认隐藏 5 槽预测器组
 	// IMM 之前未进 setPredictorPropertiesVisible，会 5 组常显在所有页面
+	setReceiverPropertiesVisible(props, false);
+	{
+		obs_property_t *p = obs_properties_get(props, "delay_servo_group");
+		if (p) obs_property_set_visible(p, false);
+	}
 	for (int i = 0; i < 5; i++) {
 		char propName[64];
 		obs_property_t *p;
@@ -1752,6 +1841,20 @@ obs_properties_t *yolo_detector_filter_properties(void *data)
 		p = obs_properties_get(props, propName); if (p) obs_property_set_visible(p, false);
 	}
 	return props;
+}
+
+// 画面直收通道 (UDP/NDI) —— 独立分页, 不混在模型/检测等页面里
+static void setReceiverPropertiesVisible(obs_properties_t *props, bool visible)
+{
+	static const char *const names[] = {
+		"udp_receiver_group", "udp_enabled", "udp_port", "udp_status",
+		"ndi_receiver_group", "ndi_enabled", "ndi_source_name", "ndi_status",
+	};
+	for (const char *name : names) {
+		obs_property_t *p = obs_properties_get(props, name);
+		if (p)
+			obs_property_set_visible(p, visible);
+	}
 }
 
 // 设置鼠标控制-基础页面的控件可见性
@@ -1922,7 +2025,7 @@ static bool onConfigChanged(obs_properties_t *props, obs_property_t *property, o
 	int currentConfig = (int)obs_data_get_int(settings, "mouse_config_select");
 	int page = (int)obs_data_get_int(settings, "settings_page");
 	int algorithm = (int)obs_data_get_int(settings, "algorithm_type_global");
-	if (algorithm < 0 || algorithm > 1) algorithm = 0;  // 0=Adaptive 1=AiMod
+	if (algorithm != 10 && (algorithm < 0 || algorithm > 1)) algorithm = 0;  // 0=AdvancedPID 1=AiModPID 10=DelayCompensator
 
 	for (int i = 0; i < 5; i++) {
 		bool isCurrentConfig = (i == currentConfig);
@@ -1981,13 +2084,13 @@ static bool onConfigChanged(obs_properties_t *props, obs_property_t *property, o
 	obs_property_set_visible(obs_properties_get(props, "adaptive_pid_controller_group"), false);
 	// 瞄准增强(速度前馈/增益调度/人形轨迹) —— 挂在页面3, 跟随高级PID
 	obs_property_set_visible(obs_properties_get(props, "aim_enhance_group"), page == 3 && algorithm == 0);
+	obs_property_set_visible(obs_properties_get(props, "delay_servo_group"), page == 3 && algorithm == 10);
 
 	// 目标选择评分: 页面5(追踪与高级)—— 与目标追踪/重识别同域, 决定"选哪个目标"
 	obs_property_set_visible(obs_properties_get(props, "target_score_group"), page == 5);
 
-	// UDP 直收: 页面0(模型与检测) —— 它决定"画面从哪进来"(绕过渲染管线),
-	// 与模型路径/目标类别同属数据源配置。放在页面1(视觉与区域)会误导用户。
-	obs_property_set_visible(obs_properties_get(props, "udp_receiver_group"), page == 0);
+	// 画面直收通道 (UDP/NDI): 独立页面8
+	setReceiverPropertiesVisible(props, page == 8);
 
 		obs_property_set_visible(obs_properties_get(props, "mouse_config_select"), page == 2 || page == 3 || page == 4 || page == 6 || page == 7);
 	obs_property_set_visible(obs_properties_get(props, "test_makcu_connection"), page == 2);
@@ -2059,6 +2162,7 @@ static bool onPageChanged(obs_properties_t *props, obs_property_t *property, obs
 	obs_property_set_visible(obs_properties_get(props, "region_y"), page == 1);
 	obs_property_set_visible(obs_properties_get(props, "region_width"), page == 1);
 	obs_property_set_visible(obs_properties_get(props, "region_height"), page == 1);
+	obs_property_set_visible(obs_properties_get(props, "region_auto_center"), page == 1);
 	obs_property_set_visible(obs_properties_get(props, "show_fov"), page == 1);
 	obs_property_set_visible(obs_properties_get(props, "fov_radius"), page == 1);
 	obs_property_set_visible(obs_properties_get(props, "show_fov_circle"), page == 1);
@@ -2083,7 +2187,7 @@ static bool onPageChanged(obs_properties_t *props, obs_property_t *property, obs
 	// 根据当前页面和配置设置鼠标控制参数可见性
 	int currentConfig = (int)obs_data_get_int(settings, "mouse_config_select");
 	int algorithm = (int)obs_data_get_int(settings, "algorithm_type_global");
-	if (algorithm < 0 || algorithm > 1) algorithm = 0;  // 0=Adaptive 1=AiMod
+	if (algorithm != 10 && (algorithm < 0 || algorithm > 1)) algorithm = 0;  // 0=AdvancedPID 1=AiModPID 10=DelayCompensator
 	for (int i = 0; i < 5; i++) {
 		bool isCurrentConfig = (i == currentConfig);
 		setMouseBasicPropertiesVisible(props, i, isCurrentConfig && page == 2);
@@ -2140,13 +2244,13 @@ static bool onPageChanged(obs_properties_t *props, obs_property_t *property, obs
 	obs_property_set_visible(obs_properties_get(props, "adaptive_pid_controller_group"), false);
 	// 瞄准增强(速度前馈/增益调度/人形轨迹) —— 挂在页面3, 跟随高级PID
 	obs_property_set_visible(obs_properties_get(props, "aim_enhance_group"), page == 3 && algorithm == 0);
+	obs_property_set_visible(obs_properties_get(props, "delay_servo_group"), page == 3 && algorithm == 10);
 
 	// 目标选择评分: 页面5(追踪与高级)—— 与目标追踪/重识别同域, 决定"选哪个目标"
 	obs_property_set_visible(obs_properties_get(props, "target_score_group"), page == 5);
 
-	// UDP 直收: 页面0(模型与检测) —— 它决定"画面从哪进来"(绕过渲染管线),
-	// 与模型路径/目标类别同属数据源配置。放在页面1(视觉与区域)会误导用户。
-	obs_property_set_visible(obs_properties_get(props, "udp_receiver_group"), page == 0);
+	// 画面直收通道 (UDP/NDI): 独立页面8
+	setReceiverPropertiesVisible(props, page == 8);
 
 	// 测试连接按钮只在基础页面显示
 	obs_property_set_visible(obs_properties_get(props, "test_makcu_connection"), page == 2);
@@ -2255,6 +2359,7 @@ static bool onPageChanged(obs_properties_t *props, obs_property_t *property, obs
 void yolo_detector_filter_defaults(obs_data_t *settings)
 {
 	obs_data_set_default_string(settings, "model_path", "");
+	obs_data_set_default_string(settings, "inference_backend", "onnxruntime");
 	// UDP 直收通道
 	obs_data_set_default_bool(settings, "udp_enabled", false);
 	obs_data_set_default_int(settings, "udp_port", 12345);
@@ -2654,6 +2759,12 @@ void yolo_detector_filter_defaults(obs_data_t *settings)
     obs_data_set_default_double(settings, "external_output_limit", 0.0);
     obs_data_set_default_double(settings, "external_ki_rate", 0.005);
     obs_data_set_default_double(settings, "external_ki_deadband", 0.5);
+    obs_data_set_default_double(settings, "delay_latency_ms", 12.0);
+    obs_data_set_default_double(settings, "delay_ppc_x", 0.55);
+    obs_data_set_default_double(settings, "delay_ppc_y", 0.55);
+    obs_data_set_default_double(settings, "delay_response_alpha", 1.0);
+    obs_data_set_default_double(settings, "delay_compensation_strength", 1.0);
+    obs_data_set_default_double(settings, "delay_soft_start_rate", 1.0);
     // IMM 默认值已在 5 配置循环 imm_*_%d 中设置
     // 自适应PID控制器默认值（全局）
     obs_data_set_default_double(settings, "adaptive_pid_kp", 1.0);
@@ -2740,6 +2851,8 @@ void yolo_detector_filter_update(void *data, obs_data_t *settings)
 	tf->isDisabled = true;
 
 	std::string newModelPath = obs_data_get_string(settings, "model_path");
+	std::string newInferenceBackend = obs_data_get_string(settings, "inference_backend");
+	if (newInferenceBackend != "fydnn") newInferenceBackend = "onnxruntime";
 	IYoloModel::Version newModelVersion = static_cast<IYoloModel::Version>(obs_data_get_int(settings, "model_version"));
 	std::string newUseGPU = obs_data_get_string(settings, "use_gpu");
 	uint32_t newNumThreads = (uint32_t)obs_data_get_int(settings, "num_threads");
@@ -2748,11 +2861,12 @@ void yolo_detector_filter_update(void *data, obs_data_t *settings)
 	bool needModelUpdate = false;
 	{
 		std::lock_guard<std::mutex> lock(tf->yoloModelMutex);
-		needModelUpdate = (newModelPath != tf->modelPath || newModelVersion != tf->modelVersion || newUseGPU != tf->useGPU || newNumThreads != tf->numThreads || newInputResolution != tf->inputResolution || !tf->yoloModel);
+		needModelUpdate = (newModelPath != tf->modelPath || newInferenceBackend != tf->inferenceBackend || newModelVersion != tf->modelVersion || newUseGPU != tf->useGPU || newNumThreads != tf->numThreads || newInputResolution != tf->inputResolution || !tf->yoloModel);
 	}
 	
 	if (needModelUpdate) {
 		tf->modelPath = newModelPath;
+		tf->inferenceBackend = newInferenceBackend;
 		tf->modelVersion = newModelVersion;
 		tf->useGPU = newUseGPU;
 		tf->numThreads = newNumThreads;
@@ -2760,9 +2874,14 @@ void yolo_detector_filter_update(void *data, obs_data_t *settings)
 		
 		if (!tf->modelPath.empty()) {
 			try {
-				obs_log(LOG_INFO, "[YOLO Filter] Loading new model: %s (backend: %s)", tf->modelPath.c_str(), tf->useGPU.c_str());
+				obs_log(LOG_INFO, "[YOLO Filter] Loading new model: %s (backend: %s, device: %s)", tf->modelPath.c_str(), tf->inferenceBackend.c_str(), tf->useGPU.c_str());
 
 				std::shared_ptr<IYoloModel> newYoloModel;
+#ifdef _WIN32
+				if (tf->inferenceBackend == "fydnn") {
+					newYoloModel = std::make_shared<FydnnModel>(tf->modelVersion);
+				} else
+#endif
 				newYoloModel = std::make_shared<ModelYOLO>(tf->modelVersion);
 
 				newYoloModel->loadModel(tf->modelPath, tf->useGPU, (int)tf->numThreads, tf->inputResolution);
@@ -2787,6 +2906,10 @@ void yolo_detector_filter_update(void *data, obs_data_t *settings)
 	
 #ifdef _WIN32
 		tf->useGpuTextureInference = obs_data_get_bool(settings, "use_gpu_texture_inference");
+		if (tf->inferenceBackend == "fydnn" && tf->useGpuTextureInference) {
+			obs_log(LOG_WARNING, "[YOLO Filter] fydnn backend uses Vulkan host staging; GPU texture inference disabled for this model");
+			tf->useGpuTextureInference = false;
+		}
 		// GPU纹理推理支持CUDA、TensorRT和DML设备
 		if (tf->useGpuTextureInference && tf->useGPU != "cuda" && tf->useGPU != "tensorrt" && tf->useGPU != "dml") {
 			obs_log(LOG_WARNING, "[YOLO Filter] GPU纹理推理需要CUDA、TensorRT或DML设备，已禁用");
@@ -2803,7 +2926,6 @@ void yolo_detector_filter_update(void *data, obs_data_t *settings)
 				obs_log(LOG_INFO, "[YOLO Filter] GPU纹理推理: DML float-buffer 路径");
 			}
 		} else {
-			tf->cudaReadyIdx.store(-1, std::memory_order_release);
 			tf->dmlReadyIdx.store(-1, std::memory_order_release);
 		}
 #endif
@@ -2820,16 +2942,38 @@ void yolo_detector_filter_update(void *data, obs_data_t *settings)
 			// 检查是否有多个目标类别设置
 			std::string targetClassesText = obs_data_get_string(settings, "target_classes_text");
 			if (!targetClassesText.empty()) {
-				// 解析逗号分隔的类别ID
+				// 解析逗号分隔的类别ID 或 类别名（模型 metadata names）
 				std::vector<int> selectedClasses;
+				std::vector<std::string> classNames = tf->yoloModel->getClassNames();
+				const auto trimItem = [](std::string s) {
+					const char *ws = " \t\r\n";
+					size_t b = s.find_first_not_of(ws);
+					if (b == std::string::npos) return std::string();
+					size_t e = s.find_last_not_of(ws);
+					return s.substr(b, e - b + 1);
+				};
 				std::stringstream ss(targetClassesText);
 				std::string item;
 				while (std::getline(ss, item, ',')) {
+					item = trimItem(item);
+					if (item.empty())
+						continue;
+					int classId = -1;
 					try {
-						int classId = std::stoi(item);
-						selectedClasses.push_back(classId);
+						classId = std::stoi(item);
 					} catch (...) {
-						// 忽略无效的数字
+						// 按名称匹配模型内嵌类别名
+						for (size_t ci = 0; ci < classNames.size(); ++ci) {
+							if (classNames[ci] == item) {
+								classId = static_cast<int>(ci);
+								break;
+							}
+						}
+					}
+					if (classId >= 0) {
+						selectedClasses.push_back(classId);
+						obs_log(LOG_INFO, "[YOLO Filter] target class '%s' -> id %d",
+								item.c_str(), classId);
 					}
 				}
 				if (!selectedClasses.empty()) {
@@ -3246,6 +3390,7 @@ tf->mouseConfigs[i].smithAutoTau = obs_data_get_bool(settings, propName);
 	//   表现为"切到 AiMod 后行为仍是高级PID, 调 AiMod 参数完全无效"。
 	// 正确做法: 旧 3(AiMod) → 新 1; 其余(含旧 0/1/2) → 新 0。
 	switch (algoGlobal) {
+		case 10: algoGlobal = 10; break;  // 云台视觉伺服 (DelayCompensator)
 		case 3:  algoGlobal = 1; break;   // 旧 AiMod → 新 AiMod
 		case 1:  algoGlobal = 1; break;   // 已是新枚举的 AiMod, 原样保留
 		default: algoGlobal = 0; break;   // 旧 0/2(Advanced/Adaptive) 与越界 → Advanced
@@ -3270,6 +3415,14 @@ tf->mouseConfigs[i].smithAutoTau = obs_data_get_bool(settings, propName);
 	tf->externalOutputLimit = (float)obs_data_get_double(settings, "external_output_limit");
 	tf->externalKiRate = (float)obs_data_get_double(settings, "external_ki_rate");
 	tf->externalKiDeadband = (float)obs_data_get_double(settings, "external_ki_deadband");
+
+	// 云台视觉伺服 (DelayCompensator) 参数
+	tf->delayLatencyMs = (float)obs_data_get_double(settings, "delay_latency_ms");
+	tf->delayPixelsPerCountX = (float)obs_data_get_double(settings, "delay_ppc_x");
+	tf->delayPixelsPerCountY = (float)obs_data_get_double(settings, "delay_ppc_y");
+	tf->delayResponseAlpha = (float)obs_data_get_double(settings, "delay_response_alpha");
+	tf->delayCompensationStrength = (float)obs_data_get_double(settings, "delay_compensation_strength");
+	tf->delaySoftStartRate = (float)obs_data_get_double(settings, "delay_soft_start_rate");
 
 	// ---- 限幅参数自愈 ----
 	// AiMod 的 P/I/D 三项都经 atan2 压缩: out = atan2(v, 10000) * (10000 - limit)。
@@ -3417,6 +3570,89 @@ tf->mouseConfigs[i].smithAutoTau = obs_data_get_bool(settings, propName);
 	startNdiReceiver(tf.get());
 
 	tf->isDisabled = false;
+}
+
+static bool delayCalibrationButton(obs_properties_t *props, obs_property_t *property, void *data)
+{
+	UNUSED_PARAMETER(props);
+	UNUSED_PARAMETER(property);
+	auto *ptr = static_cast<std::shared_ptr<yolo_detector_filter> *>(data);
+	if (!ptr || !*ptr) {
+		return true;
+	}
+	std::shared_ptr<yolo_detector_filter> tf = *ptr;
+	if (!tf->mouseController) {
+		obs_log(LOG_WARNING, "[YOLO Filter] Delay calibration: controller not ready");
+		return true;
+	}
+	tf->delayCalibToggleRequested.store(true, std::memory_order_release);
+	obs_log(LOG_INFO, "[YOLO Filter] Delay calibration %s requested",
+		tf->delayCalibActive.load(std::memory_order_acquire) ? "stop" : "start");
+	return true;
+}
+
+static bool autoCenterRegion(obs_properties_t *props, obs_property_t *property, void *data)
+{
+	UNUSED_PARAMETER(props);
+	UNUSED_PARAMETER(property);
+	auto *ptr = static_cast<std::shared_ptr<yolo_detector_filter> *>(data);
+	if (!ptr || !*ptr) {
+		return true;
+	}
+	std::shared_ptr<yolo_detector_filter> tf = *ptr;
+	if (!tf->source) {
+		return true;
+	}
+
+	int sw = 0;
+	int sh = 0;
+#ifdef _WIN32
+	sw = GetSystemMetrics(SM_CXSCREEN);
+	sh = GetSystemMetrics(SM_CYSCREEN);
+#endif
+	if (sw <= 0 || sh <= 0) {
+		sw = (int)obs_source_get_base_width(tf->source);
+		sh = (int)obs_source_get_base_height(tf->source);
+	}
+	if (sw <= 0 || sh <= 0) {
+		return true;
+	}
+
+	obs_data_t *settings = obs_source_get_settings(tf->source);
+	if (!settings) {
+		return true;
+	}
+	int rw = (int)obs_data_get_int(settings, "region_width");
+	int rh = (int)obs_data_get_int(settings, "region_height");
+	if (rw <= 0) {
+		rw = tf->regionWidth;
+	}
+	if (rh <= 0) {
+		rh = tf->regionHeight;
+	}
+	int x = (sw - rw) / 2;
+	int y = (sh - rh) / 2;
+	if (x < 0) {
+		x = 0;
+	}
+	if (y < 0) {
+		y = 0;
+	}
+	if (x > sw - rw) {
+		x = (sw > rw) ? (sw - rw) : 0;
+	}
+	if (y > sh - rh) {
+		y = (sh > rh) ? (sh - rh) : 0;
+	}
+	obs_data_set_int(settings, "region_x", x);
+	obs_data_set_int(settings, "region_y", y);
+	obs_source_update(tf->source, settings);
+	obs_data_release(settings);
+
+	tf->regionX = x;
+	tf->regionY = y;
+	obs_log(LOG_INFO, "[YOLO Detector] Auto center region: screen %dx%d region %dx%d -> x=%d y=%d", sw, sh, rw, rh, x, y);
+	return true;
 }
 
 static bool toggleInference(obs_properties_t *props, obs_property_t *property, void *data)
@@ -4986,8 +5222,12 @@ void releaseDetectionBuffer(yolo_detector_filter *filter, std::vector<Detection>
 bool publishFrameToInference(yolo_detector_filter *filter, const cv::Mat &frame,
 			     int width, int height,
 			     int frameCropX, int frameCropY,
-			     int frameCropWidth, int frameCropHeight)
+			     int frameCropWidth, int frameCropHeight,
+			     std::chrono::steady_clock::time_point captureTime)
 {
+	if (captureTime.time_since_epoch().count() == 0) {
+		captureTime = std::chrono::steady_clock::now();
+	}
 	int currentWrite = filter->inputWriteIdx.load(std::memory_order_relaxed);
 	bool submitted = false;
 
@@ -5036,7 +5276,8 @@ bool publishFrameToInference(yolo_detector_filter *filter, const cv::Mat &frame,
 			filter->inputCropHeight[targetIdx] = frameCropHeight;
 			// 采集时刻（steady ms）：推理结果消费时算检测年龄用
 			filter->inputGrabbedMs[targetIdx] = std::chrono::duration_cast<std::chrono::milliseconds>(
-				std::chrono::steady_clock::now().time_since_epoch()).count();
+				captureTime.time_since_epoch()).count();
+			filter->inputCaptureTime[targetIdx] = captureTime;
 		}
 		// Publish only after data is fully written
 		filter->bufferState[targetIdx].store(1, std::memory_order_release);
@@ -5137,6 +5378,45 @@ void startNdiReceiver(yolo_detector_filter *filter)
 	}
 }
 
+#ifdef _WIN32
+// Hand off a direct TensorRT result from the render thread to the inference
+// thread. The payload is written under trtDirectMutex, then the sequence
+// counter is bumped under inputFramesMutex so frameReadyCv{wait predicate}
+// cannot miss the wakeup.
+static void publishTrtDirectResult(yolo_detector_filter *filter,
+                                   std::vector<Detection> &&detections,
+                                   int fullWidth, int fullHeight,
+                                   int cropX, int cropY, int cropWidth, int cropHeight,
+                                   double totalMs,
+                                   std::chrono::steady_clock::time_point captureTime)
+{
+	if (captureTime.time_since_epoch().count() == 0) {
+		captureTime = std::chrono::steady_clock::now();
+	}
+	int64_t grabbedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+		captureTime.time_since_epoch()).count();
+	{
+		std::lock_guard<std::mutex> lk(filter->trtDirectMutex);
+		auto &slot = filter->trtDirectLatest;
+		slot.detections = std::move(detections);
+		slot.fullWidth = fullWidth;
+		slot.fullHeight = fullHeight;
+		slot.cropX = cropX;
+		slot.cropY = cropY;
+		slot.cropWidth = cropWidth;
+		slot.cropHeight = cropHeight;
+		slot.grabbedMs = grabbedMs;
+		slot.captureTime = captureTime;
+		slot.totalMs = totalMs;
+	}
+	{
+		std::lock_guard<std::mutex> lk(filter->inputFramesMutex);
+		filter->trtDirectSeq.fetch_add(1, std::memory_order_release);
+	}
+	filter->frameReadyCv.notify_one();
+}
+#endif
+
 void inferenceThreadWorker(yolo_detector_filter *filter)
 {
 	obs_log(LOG_INFO, "[YOLO Detector] Async inference thread started (4-buffer mode)");
@@ -5154,6 +5434,42 @@ int inferenceFrameCounter = 0;
 				continue;
 			}
 
+			std::vector<Detection> newDetections;
+			int fullWidth = 0, fullHeight = 0;
+			int cropX = 0, cropY = 0;
+			int cropWidth = 0, cropHeight = 0;
+			int64_t frameGrabbedMs = 0;   // 该帧采集时刻（检测年龄用）
+			std::chrono::steady_clock::time_point frameCaptureTime{};
+			auto inferenceStartTime = std::chrono::high_resolution_clock::now();
+
+#ifdef _WIN32
+			// Direct GPU texture path: the render thread already ran TensorRT on
+			// the GPU texture and handed off the detections. Skip frame/model work.
+			bool directPath = false;
+			{
+				const uint64_t seq = filter->trtDirectSeq.load(std::memory_order_acquire);
+				const uint64_t consumed = filter->trtDirectConsumedSeq.load(std::memory_order_relaxed);
+				if (seq != consumed) {
+					std::lock_guard<std::mutex> lk(filter->trtDirectMutex);
+					auto &slot = filter->trtDirectLatest;
+					newDetections = std::move(slot.detections);
+					fullWidth = slot.fullWidth;
+					fullHeight = slot.fullHeight;
+					cropX = slot.cropX;
+					cropY = slot.cropY;
+					cropWidth = slot.cropWidth;
+					cropHeight = slot.cropHeight;
+					frameGrabbedMs = slot.grabbedMs;
+					frameCaptureTime = slot.captureTime;
+					slot.detections.clear();
+					filter->trtDirectConsumedSeq.store(seq, std::memory_order_release);
+					directPath = true;
+					filter->trtDirectFrames.fetch_add(1, std::memory_order_relaxed);
+					inferenceStartTime = std::chrono::high_resolution_clock::now();
+				}
+			}
+#endif
+			if (!directPath) {
 			// Re-read interval each loop so UI changes take effect without restart
 			int inferenceInterval = filter->inferenceIntervalFrames <= 0
 				? 1 : filter->inferenceIntervalFrames;
@@ -5196,6 +5512,8 @@ int inferenceFrameCounter = 0;
 			std::unique_lock<std::mutex> lk(filter->inputFramesMutex);
 			filter->frameReadyCv.wait_for(lk, std::chrono::milliseconds(2), [&]() {
 				if (!filter->inferenceRunning || !filter->isInferencing) return true;
+				if (filter->trtDirectSeq.load(std::memory_order_acquire) !=
+					filter->trtDirectConsumedSeq.load(std::memory_order_relaxed)) return true;
 				for (int bi = 0; bi < filter->BUFFER_COUNT; ++bi) {
 					if (filter->bufferState[bi].load(std::memory_order_acquire) == 1) return true;
 				}
@@ -5207,10 +5525,6 @@ int inferenceFrameCounter = 0;
 
 		// 读取帧：浅拷贝 Mat 头；slot 保持 state=2 直到推理完，避免每帧 8MB clone
 		cv::Mat frame;
-		int fullWidth, fullHeight;
-		int cropX, cropY;
-		int cropWidth, cropHeight;
-		int64_t frameGrabbedMs = 0;   // 该帧采集时刻（检测年龄用）
 		{
 			std::lock_guard<std::mutex> lock(filter->inputFramesMutex);
 			frame = filter->inputFrames[readIdx];
@@ -5221,6 +5535,7 @@ int inferenceFrameCounter = 0;
 			cropWidth = filter->inputCropWidth[readIdx];
 			cropHeight = filter->inputCropHeight[readIdx];
 			frameGrabbedMs = filter->inputGrabbedMs[readIdx];
+			frameCaptureTime = filter->inputCaptureTime[readIdx];
 		}
 
 		// 安全检查：确保帧数据有效
@@ -5245,7 +5560,7 @@ int inferenceFrameCounter = 0;
 		}
 
 		auto startTime = std::chrono::high_resolution_clock::now();
-		auto inferenceStartTime = startTime;
+		inferenceStartTime = startTime;
 
 		// 裁切：连续 ROI 直接用；非连续 copyTo 线程局部缓冲
 		cv::Mat inferenceFrame;
@@ -5261,7 +5576,6 @@ int inferenceFrameCounter = 0;
 		}
 
 		// 短锁取模型快照，推理不持 yoloModelMutex
-		std::vector<Detection> newDetections;
 		std::shared_ptr<IYoloModel> modelSnap;
 		{
 			std::lock_guard<std::mutex> lock(filter->yoloModelMutex);
@@ -5296,9 +5610,6 @@ if (modelSnap) {
 						}
 					}
 				}
-				// Drain any stale D3D11 slots without using them
-				filter->cudaReadyIdx.store(-1, std::memory_order_release);
-
 				if (!gpuPathDone) {
 					newDetections = modelSnap->inference(inferenceFrame);
 				}
@@ -5309,6 +5620,7 @@ if (modelSnap) {
 
 		// 推理完成后再释放输入 slot，渲染线程可覆写
 		filter->bufferState[readIdx].store(0, std::memory_order_release);
+			} // if (!directPath)
 
 		// 记录推理时间
 		auto endTime = std::chrono::high_resolution_clock::now();
@@ -5337,13 +5649,17 @@ if (modelSnap) {
 
 		// 处理目标追踪（如果有检测结果或已有追踪目标）
 		if (!newDetections.empty() || !filter->trackedTargets.empty()) {
-			std::vector<Detection> trackedDetections;
+			static thread_local std::vector<Detection> trackedDetections;
+			trackedDetections.clear();
+			trackedDetections.reserve(newDetections.size() + filter->trackedTargets.size());
 			{
 				std::lock_guard<std::mutex> trackLock(filter->trackedTargetsMutex);
 				
 				// 使用 KalmanFilter 追踪
 				if (filter->useKalmanTracker) {
-					std::vector<KalmanDetail::DetectionObject> kalmanDets;
+					static thread_local std::vector<KalmanDetail::DetectionObject> kalmanDets;
+					kalmanDets.clear();
+					kalmanDets.reserve(newDetections.size());
 					for (const auto& det : newDetections) {
 						KalmanDetail::DetectionObject kdet;
 						kdet.bbox.x = det.x;
@@ -5447,8 +5763,10 @@ if (modelSnap) {
 					
 					std::vector<int> assignment = HungarianAlgorithm::solve(costMatrix);
 					
-					std::vector<bool> detectionMatched(n, false);
-					std::vector<bool> trackMatched(m, false);
+					static thread_local std::vector<bool> detectionMatched;
+					static thread_local std::vector<bool> trackMatched;
+					detectionMatched.assign(n, false);
+					trackMatched.assign(m, false);
 					
 					for (int i = 0; i < n; ++i) {
 						int j = assignment[i];
@@ -5551,7 +5869,7 @@ if (modelSnap) {
 				}
 				}  // end of else (原有追踪逻辑)
 				
-				filter->trackedTargets = std::move(trackedDetections);
+				filter->trackedTargets = trackedDetections;
 			}
 		}
 
@@ -5571,6 +5889,7 @@ if (modelSnap) {
 				result->timestampMs = std::chrono::duration_cast<std::chrono::milliseconds>(
 					nowSteady.time_since_epoch()).count();
 				result->grabbedMs = frameGrabbedMs;
+				result->captureTime = frameCaptureTime;
 				result->generation = filter->resultGeneration_.fetch_add(1, std::memory_order_relaxed) + 1;
 				
 				std::lock_guard<std::mutex> resultLock(filter->inferenceResultMutex_);
@@ -5902,54 +6221,6 @@ static void renderRegion(yolo_detector_filter *filter, uint32_t frameWidth, uint
 	gs_technique_end(tech);
 }
 
-static void renderLabelsWithOpenCV(cv::Mat &image, yolo_detector_filter *filter)
-{
-	std::vector<Detection> detectionsCopy;
-	{
-		std::lock_guard<std::mutex> lock(filter->detectionsMutex);
-		if (filter->detections.empty()) {
-			return;
-		}
-		detectionsCopy = filter->detections;
-	}
-
-	int frameWidth = image.cols;
-	int frameHeight = image.rows;
-	int fontFace = cv::FONT_HERSHEY_SIMPLEX;
-	double fontScale = 0.5;
-	int thickness = 2;
-	int baseline = 0;
-
-	for (const auto& det : detectionsCopy) {
-		int x = static_cast<int>(det.x * frameWidth);
-		int y = static_cast<int>(det.y * frameHeight);
-		int w = static_cast<int>(det.width * frameWidth);
-		int h = static_cast<int>(det.height * frameHeight);
-
-		// 构建标签文本：类别ID(0-10) + 置信度(浮点数)
-		char labelText[64];
-		snprintf(labelText, sizeof(labelText), "%d: %.2f", det.classId, det.confidence);
-
-		// 获取文本大小
-		cv::Size textSize = cv::getTextSize(labelText, fontFace, fontScale, thickness, &baseline);
-
-		// 绘制标签背景
-		cv::Point textOrg(x, y - 5);
-		cv::rectangle(image, 
-			cv::Point(textOrg.x, textOrg.y - textSize.height - 5),
-			cv::Point(textOrg.x + textSize.width + 10, textOrg.y + baseline),
-			cv::Scalar(0, 0, 0, 200),
-			-1);
-
-		// 绘制文本
-		cv::putText(image, labelText, 
-			cv::Point(textOrg.x + 5, textOrg.y),
-			fontFace, fontScale, 
-			cv::Scalar(0, 255, 0, 255), 
-			thickness);
-	}
-}
-
 static void exportCoordinatesToFile(yolo_detector_filter *filter, uint32_t frameWidth, uint32_t frameHeight)
 {
 	if (filter->coordinateOutputPath.empty()) {
@@ -6260,6 +6531,7 @@ void yolo_detector_filter_video_tick(void *data, float seconds)
 				// 比 avgInferenceTimeMs 更真实地反映目标位置滞后量
 				if (inferenceResult->grabbedMs > 0)
 					tf->lastDetectionAgeMs = nowMs - inferenceResult->grabbedMs;
+				tf->lastConsumedCaptureTime_ = inferenceResult->captureTime;
 				// Always refresh detections from the latest valid result (same gen is OK —
 				// controller needs current boxes each tick). Age gate handles staleness.
 				{
@@ -6307,10 +6579,14 @@ void yolo_detector_filter_video_tick(void *data, float seconds)
 #ifdef _WIN32
 	// === 准星检测：吸管取色 + HSV检测管线 ===
 	if (tf->crosshairConfig.enabled) {
-		cv::Mat bgrFrame;
+		cv::Mat& bgrFrame = tf->crosshairTickFrame;
 		{
 			std::lock_guard<std::mutex> lock(tf->crosshairFrameMutex);
-			bgrFrame = tf->crosshairFrameBuf.clone();
+			if (tf->crosshairFrameBuf.empty()) {
+				bgrFrame.release();
+			} else {
+				tf->crosshairFrameBuf.copyTo(bgrFrame);
+			}
 		}
 
 		// 吸管取色处理
@@ -6597,10 +6873,14 @@ void yolo_detector_filter_video_tick(void *data, float seconds)
 		mcConfig.ghostNoiseIntensity = cfg.ghostNoiseIntensity;
 		mcConfig.ghostVerticalSnapRatio = cfg.ghostVerticalSnapRatio;
 		mcConfig.ghostNoiseFreq = cfg.ghostNoiseFreq;
-		// 算法选择（使用全局设置）0=AdvancedPID, 1=AiModPID
-		mcConfig.algorithmType = (tf->algorithmTypeGlobal == 1)
-			? AlgorithmType::AiModPID
-			: AlgorithmType::AdvancedPID;
+		// 算法选择（使用全局设置）0=AdvancedPID, 1=AiModPID, 10=DelayCompensator
+		if (tf->algorithmTypeGlobal == 10) {
+			mcConfig.algorithmType = AlgorithmType::DelayCompensator;
+		} else if (tf->algorithmTypeGlobal == 1) {
+			mcConfig.algorithmType = AlgorithmType::AiModPID;
+		} else {
+			mcConfig.algorithmType = AlgorithmType::AdvancedPID;
+		}
 		// 专业PID参数
 		mcConfig.externalKpX = tf->externalKpX;
 		mcConfig.externalKiX = tf->externalKiX;
@@ -6619,6 +6899,13 @@ void yolo_detector_filter_video_tick(void *data, float seconds)
 		mcConfig.externalOutputLimit = tf->externalOutputLimit;
 		mcConfig.externalKiRate = tf->externalKiRate;
 		mcConfig.externalKiDeadband = tf->externalKiDeadband;
+		// 云台视觉伺服 (DelayCompensator) 参数
+		mcConfig.delayLatencyMs = tf->delayLatencyMs;
+		mcConfig.delayPixelsPerCountX = tf->delayPixelsPerCountX;
+		mcConfig.delayPixelsPerCountY = tf->delayPixelsPerCountY;
+		mcConfig.delayResponseAlpha = tf->delayResponseAlpha;
+		mcConfig.delayCompensationStrength = tf->delayCompensationStrength;
+		mcConfig.delaySoftStartRate = tf->delaySoftStartRate;
 		// 神经网络轨迹生成器参数
 		mcConfig.enableNeuralPath = cfg.enableNeuralPath;
 		mcConfig.neuralPathPoints = cfg.neuralPathPoints;
@@ -6642,6 +6929,7 @@ void yolo_detector_filter_video_tick(void *data, float seconds)
 		}
 		
 		tf->mouseController->updateConfig(mcConfig);
+		tf->lastControllerConfigIndex_ = configIndex;
 	};
 
 	// 缓动函数 - ease-out cubic
@@ -6694,6 +6982,81 @@ void yolo_detector_filter_video_tick(void *data, float seconds)
 	// 更新FOV过渡
 	updateFovTransition();
 
+	// ==== 云台视觉伺服 GmcProbe 标定同步 ====
+	// 标定与两轴控制器同一线程（video_tick）；video_render 只负责把最新紧凑 BGR crop 放进中转槽。
+	auto delayCalibFrameToController = [&tf]() {
+		if (!tf->mouseController) {
+			return;
+		}
+		if (tf->delayCalibToggleRequested.exchange(false, std::memory_order_acq_rel)) {
+			obs_log(LOG_INFO,
+				"[YOLO Filter] delay calibration toggle: configIndex=%d controllerType=%d",
+				tf->currentConfigIndex >= 0 && tf->currentConfigIndex < 5 ? tf->currentConfigIndex : 0,
+				tf->currentConfigIndex >= 0 && tf->currentConfigIndex < 5
+					? tf->mouseConfigs[tf->currentConfigIndex].controllerType : -1);
+			tf->mouseController->requestDelayCalibrationToggle();
+		}
+		if (!tf->delayCalibActive.load(std::memory_order_acquire) &&
+		    !tf->mouseController->isDelayCalibrationActive()) {
+			return;
+		}
+		cv::Mat frameCopy;
+		std::chrono::steady_clock::time_point ct{};
+		{
+			std::lock_guard<std::mutex> lk(tf->delayCalibFrameMutex);
+			if (tf->delayCalibFrameSeq == tf->delayCalibFrameSentSeq ||
+			    tf->delayCalibFrameBgr.empty()) {
+				return;
+			}
+			tf->delayCalibFrameBgr.copyTo(frameCopy);
+			ct = tf->delayCalibCaptureTime;
+			tf->delayCalibFrameSentSeq = tf->delayCalibFrameSeq;
+		}
+		tf->mouseController->setDelayCalibrationFrame(
+			frameCopy.ptr<uint8_t>(), frameCopy.cols, frameCopy.rows, ct);
+	};
+
+	auto delayCalibAfterTick = [&tf]() {
+		if (!tf->mouseController) {
+			return;
+		}
+		tf->delayCalibActive.store(tf->mouseController->isDelayCalibrationActive(),
+					   std::memory_order_release);
+		double d = 0.0, gx = 0.0, gy = 0.0;
+		if (tf->mouseController->takeDelayCalibrationWriteback(d, gx, gy)) {
+			tf->delayLatencyMs = static_cast<float>(d);
+			tf->delayPixelsPerCountX = static_cast<float>(gx);
+			tf->delayPixelsPerCountY = static_cast<float>(gy);
+			if (tf->source) {
+				obs_data_t *s = obs_source_get_settings(tf->source);
+				if (s) {
+					obs_data_set_double(s, "delay_latency_ms", d);
+					obs_data_set_double(s, "delay_ppc_x", gx);
+					obs_data_set_double(s, "delay_ppc_y", gy);
+					// 回填写入 OBS settings，保证 UI 滑块与下次加载都使用标定值
+					obs_source_update(tf->source, s);
+					obs_data_release(s);
+				}
+			}
+			obs_log(LOG_INFO,
+				"[YOLO Filter] GmcProbe writeback applied: latency=%.3fms ppcX=%.4f ppcY=%.4f",
+				d, gx, gy);
+		}
+	};
+
+	// 标定所用配置：优先 UI 当前“配置选择”(mouse_config_select)，而不是热键激活配置或上次应用配置。
+	// 否则未按热键时会回落到配置 0（可能正是未连接的 MAKCU 串口），导致脉冲发不出去。
+	auto delayCalibConfigIndex = [&tf]() -> int {
+		int idx = tf->currentConfigIndex;
+		if (idx < 0 || idx >= 5) {
+			idx = tf->lastControllerConfigIndex_;
+		}
+		if (idx < 0 || idx >= 5) {
+			idx = 0;
+		}
+		return idx;
+	};
+
 	// 动态FOV切换逻辑
 	if (tf->useDynamicFOV) {
 		std::vector<Detection> detectionsCopy;
@@ -6739,7 +7102,11 @@ void yolo_detector_filter_video_tick(void *data, float seconds)
 			if (tf->isInferencing) {
 				int activeConfig = getActiveConfig();
 				if (activeConfig >= 0) {
-					applyConfigToController(activeConfig);
+					const bool delayCalibWanted =
+						tf->delayCalibToggleRequested.load(std::memory_order_acquire) ||
+						tf->delayCalibActive.load(std::memory_order_acquire) ||
+						tf->mouseController->isDelayCalibrationActive();
+					applyConfigToController(delayCalibWanted ? delayCalibConfigIndex() : activeConfig);
 					int frameWidth = 0, frameHeight = 0, cropX = 0, cropY = 0;
 					{
 						std::lock_guard<std::mutex> lock(tf->inferenceFrameSizeMutex);
@@ -6762,25 +7129,51 @@ void yolo_detector_filter_video_tick(void *data, float seconds)
 					}
 					// 检测年龄(采集→消费)才是目标位置真实滞后量；avgInferenceTimeMs 不含排队+帧间隔
 					tf->mouseController->setInferenceTimeMs((float)tf->lastDetectionAgeMs);
+					// 真实帧采集时间戳（曝光时间戳最佳可得值），供 DelayCompensator 使用
+					tf->mouseController->setDetectionCaptureTime(tf->lastConsumedCaptureTime_);
 					// 传递准星位置作为瞄准起点（后坐力补偿）
 					if (tf->crosshairDetected) {
 						tf->mouseController->setAimOrigin(tf->crosshairPixelX, tf->crosshairPixelY);
 					} else {
 						tf->mouseController->setAimOrigin(-1.0f, -1.0f);  // 无准星时用画面中心
 					}
+					delayCalibFrameToController();
 					tf->mouseController->tick();
+					delayCalibAfterTick();
+				} else {
+					const bool delayCalibWanted =
+						tf->delayCalibToggleRequested.load(std::memory_order_acquire) ||
+						tf->delayCalibActive.load(std::memory_order_acquire) ||
+						tf->mouseController->isDelayCalibrationActive();
+					if (delayCalibWanted) {
+						applyConfigToController(delayCalibConfigIndex());
+						delayCalibFrameToController();
+						tf->mouseController->tick();
+						delayCalibAfterTick();
+					} else {
+						MouseControllerConfig mcConfig;
+						mcConfig.enableMouseControl = false;
+						tf->mouseController->updateConfig(mcConfig);
+						tf->mouseController->tick();
+					}
+				}
+			} else {
+				// 即使不在推理，也要确保自动扳机被释放
+				const bool delayCalibWanted =
+					tf->delayCalibToggleRequested.load(std::memory_order_acquire) ||
+					tf->delayCalibActive.load(std::memory_order_acquire) ||
+					tf->mouseController->isDelayCalibrationActive();
+				if (delayCalibWanted) {
+					applyConfigToController(delayCalibConfigIndex());
+					delayCalibFrameToController();
+					tf->mouseController->tick();
+					delayCalibAfterTick();
 				} else {
 					MouseControllerConfig mcConfig;
 					mcConfig.enableMouseControl = false;
 					tf->mouseController->updateConfig(mcConfig);
 					tf->mouseController->tick();
 				}
-			} else {
-				// 即使不在推理，也要确保自动扳机被释放
-				MouseControllerConfig mcConfig;
-				mcConfig.enableMouseControl = false;
-				tf->mouseController->updateConfig(mcConfig);
-				tf->mouseController->tick();
 			}
 		}
 	} else {
@@ -6789,7 +7182,11 @@ void yolo_detector_filter_video_tick(void *data, float seconds)
 			if (tf->isInferencing) {
 				int activeConfig = getActiveConfig();
 				if (activeConfig >= 0) {
-					applyConfigToController(activeConfig);
+					const bool delayCalibWanted =
+						tf->delayCalibToggleRequested.load(std::memory_order_acquire) ||
+						tf->delayCalibActive.load(std::memory_order_acquire) ||
+						tf->mouseController->isDelayCalibrationActive();
+					applyConfigToController(delayCalibWanted ? delayCalibConfigIndex() : activeConfig);
 					std::vector<Detection> detectionsCopy;
 					int frameWidth = 0, frameHeight = 0, cropX = 0, cropY = 0;
 					{
@@ -6817,25 +7214,51 @@ void yolo_detector_filter_video_tick(void *data, float seconds)
 					}
 					// 检测年龄(采集→消费)才是目标位置真实滞后量；avgInferenceTimeMs 不含排队+帧间隔
 					tf->mouseController->setInferenceTimeMs((float)tf->lastDetectionAgeMs);
+					// 真实帧采集时间戳（曝光时间戳最佳可得值），供 DelayCompensator 使用
+					tf->mouseController->setDetectionCaptureTime(tf->lastConsumedCaptureTime_);
 					// 传递准星位置作为瞄准起点（后坐力补偿）
 					if (tf->crosshairDetected) {
 						tf->mouseController->setAimOrigin(tf->crosshairPixelX, tf->crosshairPixelY);
 					} else {
 						tf->mouseController->setAimOrigin(-1.0f, -1.0f);  // 无准星时用画面中心
 					}
+					delayCalibFrameToController();
 					tf->mouseController->tick();
+					delayCalibAfterTick();
+				} else {
+					const bool delayCalibWanted =
+						tf->delayCalibToggleRequested.load(std::memory_order_acquire) ||
+						tf->delayCalibActive.load(std::memory_order_acquire) ||
+						tf->mouseController->isDelayCalibrationActive();
+					if (delayCalibWanted) {
+						applyConfigToController(delayCalibConfigIndex());
+						delayCalibFrameToController();
+						tf->mouseController->tick();
+						delayCalibAfterTick();
+					} else {
+						MouseControllerConfig mcConfig;
+						mcConfig.enableMouseControl = false;
+						tf->mouseController->updateConfig(mcConfig);
+						tf->mouseController->tick();
+					}
+				}
+			} else {
+				// 即使不在推理，也要确保自动扳机被释放
+				const bool delayCalibWanted =
+					tf->delayCalibToggleRequested.load(std::memory_order_acquire) ||
+					tf->delayCalibActive.load(std::memory_order_acquire) ||
+					tf->mouseController->isDelayCalibrationActive();
+				if (delayCalibWanted) {
+					applyConfigToController(delayCalibConfigIndex());
+					delayCalibFrameToController();
+					tf->mouseController->tick();
+					delayCalibAfterTick();
 				} else {
 					MouseControllerConfig mcConfig;
 					mcConfig.enableMouseControl = false;
 					tf->mouseController->updateConfig(mcConfig);
 					tf->mouseController->tick();
 				}
-			} else {
-				// 即使不在推理，也要确保自动扳机被释放
-				MouseControllerConfig mcConfig;
-				mcConfig.enableMouseControl = false;
-				tf->mouseController->updateConfig(mcConfig);
-				tf->mouseController->tick();
 			}
 		}
 	}
@@ -6894,7 +7317,6 @@ void yolo_detector_filter_video_render(void *data, gs_effect_t *_effect)
 		return;
 	}
 
-bool needShowLabels = tf->showLabel || tf->showConfidence;
 		// Align capture with inference interval: skip stage/map on non-infer frames
 		// when capture is only needed for inference (saves GPU→CPU cost under low FPS)
 		bool needInferCapture = tf->isInferencing;
@@ -6905,7 +7327,8 @@ bool needShowLabels = tf->showLabel || tf->showConfidence;
 				needInferCapture = false;
 			}
 		}
-		bool needCapture = tf->showFloatingWindow || needInferCapture || needShowLabels
+		bool needCapture = tf->showFloatingWindow || needInferCapture ||
+				   tf->delayCalibActive.load(std::memory_order_acquire)
 	#ifdef _WIN32
 			|| tf->crosshairConfig.enabled
 	#endif
@@ -6928,15 +7351,91 @@ bool needShowLabels = tf->showLabel || tf->showConfidence;
 			gs_ortho(0.0f, (float)width, 0.0f, (float)height, -100.0f, 100.0f);
 			gs_blend_state_push();
 			gs_blend_function(GS_BLEND_ONE, GS_BLEND_ZERO);
+			// captureTime：OBS 滤镜层拿不到传感器曝光时间戳，这里取“采样源绘制开始”的
+			// 单调时钟时刻（尽可能贴近采集，而不是推理完成或回读到内存的时刻）。
+			const auto frameCaptureTime = std::chrono::steady_clock::now();
 			obs_source_video_render(target);
 			gs_blend_state_pop();
 			gs_texrender_end(tf->texrender);
 
 gs_texture_t *tex = gs_texrender_get_texture(tf->texrender);
 				if (tex) {
-					// D3D11 CUDA interop disabled (cross-thread register → device removed).
-					// GPU texture path uses stagesurface BGRA → float letterbox below.
-					
+					// 计算裁切区域信息（GPU 直通与 CPU 回读路径共用）
+					int frameCropX = 0, frameCropY = 0;
+					int frameCropWidth = static_cast<int>(width), frameCropHeight = static_cast<int>(height);
+					if (tf->useRegion) {
+						frameCropX = std::max(0, tf->regionX);
+						frameCropY = std::max(0, tf->regionY);
+						frameCropWidth = std::min(tf->regionWidth, static_cast<int>(width) - frameCropX);
+						frameCropHeight = std::min(tf->regionHeight, static_cast<int>(height) - frameCropY);
+						if (frameCropWidth <= 0 || frameCropHeight <= 0) {
+							frameCropX = 0;
+							frameCropY = 0;
+							frameCropWidth = width;
+							frameCropHeight = height;
+						}
+					}
+
+					bool trtDirectDone = false;
+#ifdef _WIN32
+					// 直接 GPU 纹理推理：在 obs_enter_graphics 内对 texrender 的
+					// ID3D11Texture2D 做 CUDA interop + TensorRT，零 CPU 读回。
+					if (needInferCapture && tf->useGpuTextureInference) {
+						std::shared_ptr<IYoloModel> modelSnap;
+						{
+							std::lock_guard<std::mutex> lk(tf->yoloModelMutex);
+							modelSnap = tf->yoloModel;
+						}
+						if (modelSnap && modelSnap->isGpuTextureSupported()) {
+							gs_flush();
+							InferenceLatency lat;
+							auto directDets = modelSnap->inferenceFromTexture(
+								gs_texture_get_obj(tex),
+								frameCropX, frameCropY, frameCropWidth, frameCropHeight,
+								static_cast<int>(width), static_cast<int>(height), &lat);
+							if (lat.isGpuPath) {
+								publishTrtDirectResult(tf.get(), std::move(directDets),
+									static_cast<int>(width), static_cast<int>(height),
+									frameCropX, frameCropY, frameCropWidth, frameCropHeight,
+									lat.totalMs, frameCaptureTime);
+								trtDirectDone = true;
+								if (!tf->trtDirectFirstLogged) {
+									tf->trtDirectFirstLogged = true;
+									obs_log(LOG_INFO,
+										"[YOLO Filter] Direct TRT texture inference active: first frame total=%.3fms (gpu+preprocess)=%.3fms post=%.3fms crop=%dx%d",
+										lat.totalMs, lat.inferenceMs, lat.postprocessMs,
+										frameCropWidth, frameCropHeight);
+								}
+								tf->trtDirectLatencySamples.push_back(lat.totalMs);
+								if (tf->trtDirectLatencySamples.size() >= 120) {
+									auto v = tf->trtDirectLatencySamples;
+									std::sort(v.begin(), v.end());
+									double sum = 0.0;
+									for (double x : v) sum += x;
+									auto pct = [&](double p) {
+										size_t idx = static_cast<size_t>(p * (v.size() - 1));
+										return v[idx];
+									};
+									obs_log(LOG_INFO,
+										"[YOLO Filter] Direct TRT texture infer %zu frames: avg=%.3fms p50=%.3f p95=%.3f p99=%.3f min=%.3f max=%.3f",
+										v.size(), sum / static_cast<double>(v.size()),
+										pct(0.50), pct(0.95), pct(0.99), v.front(), v.back());
+									tf->trtDirectLatencySamples.clear();
+								}
+							} else {
+								tf->trtDirectFailures.fetch_add(1, std::memory_order_relaxed);
+								obs_log(LOG_WARNING,
+									"[YOLO Filter] Direct GPU texture inference failed; falling back to frame path");
+							}
+						}
+					}
+#endif
+					bool needCpuFrame = true;
+#ifdef _WIN32
+					needCpuFrame = !trtDirectDone || tf->showFloatingWindow || tf->crosshairConfig.enabled ||
+						       tf->delayCalibActive.load(std::memory_order_acquire);
+#endif
+					if (needCpuFrame) {
 					if (!tf->stagesurface || 
 					    gs_stagesurface_get_width(tf->stagesurface) != width || 
 					    gs_stagesurface_get_height(tf->stagesurface) != height) {
@@ -6952,26 +7451,13 @@ gs_texture_t *tex = gs_texrender_get_texture(tf->texrender);
 					if (gs_stagesurface_map(tf->stagesurface, &video_data, &linesize)) {
 						// 直接使用映射数据，避免克隆
 						cv::Mat temp(height, width, CV_8UC4, video_data, linesize);
-						
-// 计算裁切区域信息
-						int frameCropX = 0, frameCropY = 0;
-						int frameCropWidth = static_cast<int>(width), frameCropHeight = static_cast<int>(height);
-						if (tf->useRegion) {
-							frameCropX = std::max(0, tf->regionX);
-							frameCropY = std::max(0, tf->regionY);
-							frameCropWidth = std::min(tf->regionWidth, static_cast<int>(width) - frameCropX);
-							frameCropHeight = std::min(tf->regionHeight, static_cast<int>(height) - frameCropY);
-							if (frameCropWidth <= 0 || frameCropHeight <= 0) {
-								frameCropX = 0;
-								frameCropY = 0;
-								frameCropWidth = width;
-								frameCropHeight = height;
-							}
-						}
 // === 四缓冲区无锁帧提交 ===
+							if (!trtDirectDone) {
 							publishFrameToInference(tf.get(), temp, width, height,
 									       frameCropX, frameCropY,
-									       frameCropWidth, frameCropHeight);
+									       frameCropWidth, frameCropHeight,
+									       frameCaptureTime);
+							}
 						
 						// 只在悬浮窗开启时才克隆裁切后的区域
 						if (tf->showFloatingWindow) {
@@ -6985,7 +7471,8 @@ gs_texture_t *tex = gs_texrender_get_texture(tf->texrender);
 							int actualCropHeight = std::min(cropHeight, temp.rows - cropOffsetY);
 							
 							if (actualCropWidth > 0 && actualCropHeight > 0) {
-								originalImage = temp(cv::Rect(cropOffsetX, cropOffsetY, actualCropWidth, actualCropHeight)).clone();
+								temp(cv::Rect(cropOffsetX, cropOffsetY, actualCropWidth, actualCropHeight)).copyTo(tf->floatingCaptureBuf);
+								originalImage = tf->floatingCaptureBuf;
 							}
 						}
 
@@ -7002,16 +7489,23 @@ gs_texture_t *tex = gs_texrender_get_texture(tf->texrender);
 							int x1 = std::min(temp.cols, centerX + searchRadius);
 							int y1 = std::min(temp.rows, centerY + searchRadius);
 
-							cv::Mat bgrCrop;
-							cv::cvtColor(temp(cv::Rect(x0, y0, x1 - x0, y1 - y0)), bgrCrop, cv::COLOR_BGRA2BGR);
 							std::lock_guard<std::mutex> chLock(tf->crosshairFrameMutex);
-							tf->crosshairFrameBuf = std::move(bgrCrop);
+							cv::cvtColor(temp(cv::Rect(x0, y0, x1 - x0, y1 - y0)), tf->crosshairFrameBuf, cv::COLOR_BGRA2BGR);
 							tf->crosshairCropOffsetX = x0;
 							tf->crosshairCropOffsetY = y0;
 						}
+						// 云台视觉伺服 GmcProbe 标定帧：完整源画面（紧凑 3 通道 BGR），不使用检测裁剪区
+						if (tf->delayCalibActive.load(std::memory_order_acquire)) {
+							cv::Mat calibBgr;
+							cv::cvtColor(temp, calibBgr, cv::COLOR_BGRA2BGR);
+							std::lock_guard<std::mutex> lk(tf->delayCalibFrameMutex);
+							tf->delayCalibFrameBgr = std::move(calibBgr);
+							tf->delayCalibCaptureTime = frameCaptureTime;
+							tf->delayCalibFrameSeq++;
+						}
 						
 // GPU texture path: BGRA → letterbox float CHW (render thread), for DML/CUDA/TRT
-									if (tf->useGpuTextureInference && tf->yoloModel &&
+									if (!trtDirectDone && tf->useGpuTextureInference && tf->yoloModel &&
 									    tf->yoloModel->isDmlTextureSupported()) {
 										int dstW = tf->yoloModel->getInputWidth();
 										int dstH = tf->yoloModel->getInputHeight();
@@ -7044,7 +7538,7 @@ gs_texture_t *tex = gs_texrender_get_texture(tf->texrender);
 											tmpFrame.fullWidth = static_cast<int>(width);
 											tmpFrame.fullHeight = static_cast<int>(height);
 											tmpFrame.timestamp = std::chrono::duration_cast<std::chrono::milliseconds>(
-												std::chrono::high_resolution_clock::now().time_since_epoch()).count();
+												frameCaptureTime.time_since_epoch()).count();
 											tf->dmlReadyIdx.store(widx, std::memory_order_release);
 											tf->dmlWriteIdx.store(widx ^ 1, std::memory_order_relaxed);
 										}
@@ -7052,6 +7546,7 @@ gs_texture_t *tex = gs_texrender_get_texture(tf->texrender);
 						gs_stagesurface_unmap(tf->stagesurface);
 					}
 				}
+					} // if (needCpuFrame)
 			}
 		}
 		obs_leave_graphics();

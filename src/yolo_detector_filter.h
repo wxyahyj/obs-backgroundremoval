@@ -393,7 +393,7 @@ struct yolo_detector_filter : public filter_data, public std::enable_shared_from
 #endif
 	}
 };
-// === 渲染 (filter_rendering.cpp) ===
+// === 渲染 ===
 void renderDetectionBoxes(yolo_detector_filter *filter, uint32_t frameWidth, uint32_t frameHeight);
 void renderKalmanPredictions(yolo_detector_filter *filter, uint32_t frameWidth, uint32_t frameHeight);
 void renderKalmanTrajectories(yolo_detector_filter *filter, uint32_t frameWidth, uint32_t frameHeight);
@@ -413,8 +413,8 @@ void drawDetectionsOnFloatingFrame(yolo_detector_filter *filter);
 // 按设置启停 UDP 接收线程。
 void startUdpReceiver(yolo_detector_filter *filter);
 
-// === UI (filter_properties.cpp) ===
-// yolo_detector_filter_properties 声明在yolo-detector-filter.h (extern "C")
+// === UI ===
+// yolo_detector_filter_properties 声明在本头文件 (extern "C")
 bool toggleInference(obs_properties_t *props, obs_property_t *property, void *data);
 bool refreshStats(obs_properties_t *props, obs_property_t *property, void *data);
 bool testMAKCUConnection(obs_properties_t *props, obs_property_t *property, void *data);
@@ -423,7 +423,7 @@ bool testMAKCUConnection(obs_properties_t *props, obs_property_t *property, void
 bool saveConfigCallback(obs_properties_t *props, obs_property_t *property, void *data);
 bool loadConfigCallback(obs_properties_t *props, obs_property_t *property, void *data);
 
-// === 浮窗 (filter_floating.cpp) ===
+// === 浮窗 ===
 LRESULT CALLBACK FloatingWindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
 void createFloatingWindow(yolo_detector_filter *filter);
 void destroyFloatingWindow(yolo_detector_filter *filter);

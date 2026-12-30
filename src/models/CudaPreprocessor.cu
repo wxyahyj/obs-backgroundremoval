@@ -226,6 +226,22 @@ bool cudaLetterboxAndPreprocessWithParamsCrop(
         return false;
     }
 
+    bool ok = cudaLetterboxAndPreprocessWithParamsCropSurface(
+        srcSurface, dstBuffer, params, cropX, cropY, stream);
+    cudaDestroySurfaceObject(srcSurface);
+    return ok;
+}
+
+bool cudaLetterboxAndPreprocessWithParamsCropSurface(
+    cudaSurfaceObject_t srcSurface,
+    float* dstBuffer,
+    const LetterboxParams& params,
+    int cropX,
+    int cropY,
+    cudaStream_t stream
+) {
+    if (!srcSurface || !dstBuffer || params.dstWidth <= 0 || params.dstHeight <= 0) return false;
+
     int channelSize = params.dstWidth * params.dstHeight;
     float* dstR = dstBuffer;
     float* dstG = dstBuffer + channelSize;
@@ -247,8 +263,7 @@ bool cudaLetterboxAndPreprocessWithParamsCrop(
         params.padX, params.padY
     );
 
-    err = cudaGetLastError();
-    cudaDestroySurfaceObject(srcSurface);
+    cudaError_t err = cudaGetLastError();
 
     return (err == cudaSuccess);
 }

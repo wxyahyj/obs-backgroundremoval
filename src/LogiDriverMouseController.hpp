@@ -24,6 +24,7 @@ public:
 
 protected:
     void moveMouse(int dx, int dy) override;
+    GimbalServoController::Receipt executeServoCounts(int dx, int dy) override;
     void performClickDown() override;
     void performClickUp() override;
     bool checkFiring() override;

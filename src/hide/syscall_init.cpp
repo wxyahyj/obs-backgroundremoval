@@ -467,6 +467,16 @@ bool detectNtdllHooks(void)
     return detectHooksInternal(base);
 }
 
+bool isReady(void)
+{
+    /* 所有目标 SSN 都已填入即视作 stub 可用 (与 init() 成功条件一致)。 */
+    for (size_t i = 0; i < sizeof(kTargets) / sizeof(kTargets[0]); i++) {
+        if (*kTargets[i].ssn == 0 || *kTargets[i].ssn >= 0x200)
+            return false;
+    }
+    return true;
+}
+
 int restoreNtdllStubs(void)
 {
     uintptr_t base = getNtdllBase();

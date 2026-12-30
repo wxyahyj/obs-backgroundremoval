@@ -38,6 +38,7 @@ public:
     ControllerType getControllerType() const override { return ControllerType::MAKCU; }
 
     bool isConnected() const { return connected_.load(std::memory_order_acquire); }
+    bool isDeviceConnected() const override { return isConnected(); }
     bool testCommunication();
 
     // 真实移动测试: 发送一串"画Z字"位移并统计成功/失败帧数。
@@ -65,6 +66,7 @@ public:
 
 protected:
     void moveMouse(int dx, int dy) override;
+    GimbalServoController::Receipt executeServoCounts(int dx, int dy) override;
     void performClickDown() override;
     void performClickUp() override;
     bool checkFiring() override;

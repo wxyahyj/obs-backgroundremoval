@@ -87,6 +87,32 @@ void NtUserSendInputMouseController::moveMouse(int dx, int dy)
     }
 }
 
+GimbalServoController::Receipt NtUserSendInputMouseController::executeServoCounts(int dx, int dy)
+{
+    GimbalServoController::Receipt receipt;
+    if (dx == 0 && dy == 0) {
+        return receipt;
+    }
+    INPUT input = {};
+    input.type = INPUT_MOUSE;
+    input.mi.dwFlags = MOUSEEVENTF_MOVE;
+    input.mi.dx = dx;
+    input.mi.dy = dy;
+    UINT result = 0;
+    if (!functionAvailable_ || !pfnNtUserSendInput_) {
+        result = SendInput(1, &input, sizeof(INPUT));
+    } else {
+        FN_NtUserSendInput pfn = (FN_NtUserSendInput)pfnNtUserSendInput_;
+        result = pfn(1, &input, sizeof(INPUT));
+    }
+    if (result == 1) {
+        receipt.executedX = dx;
+        receipt.executedY = dy;
+        receipt.writeTime = GimbalServoController::Clock::now();
+    }
+    return receipt;
+}
+
 void NtUserSendInputMouseController::performClickDown()
 {
     if (!functionAvailable_ || !pfnNtUserSendInput_) {

@@ -94,6 +94,36 @@ void NtUserInjectMouseController::moveMouse(int dx, int dy)
     pfn(&data, 1);
 }
 
+GimbalServoController::Receipt NtUserInjectMouseController::executeServoCounts(int dx, int dy)
+{
+    GimbalServoController::Receipt receipt;
+    if (dx == 0 && dy == 0) {
+        return receipt;
+    }
+    bool accepted = false;
+    if (!functionAvailable_ || !pfnInjectMouseInput_) {
+        INPUT input = {};
+        input.type = INPUT_MOUSE;
+        input.mi.dwFlags = MOUSEEVENTF_MOVE;
+        input.mi.dx = dx;
+        input.mi.dy = dy;
+        accepted = SendInput(1, &input, sizeof(INPUT)) == 1;
+    } else {
+        INJECT_MOUSE_INPUT data = {};
+        data.dx = dx;
+        data.dy = dy;
+        data.dwFlags = MOUSEEVENTF_MOVE;
+        FN_InjectMouseInput pfn = (FN_InjectMouseInput)pfnInjectMouseInput_;
+        accepted = pfn(&data, 1) != FALSE;
+    }
+    if (accepted) {
+        receipt.executedX = dx;
+        receipt.executedY = dy;
+        receipt.writeTime = GimbalServoController::Clock::now();
+    }
+    return receipt;
+}
+
 void NtUserInjectMouseController::performClickDown()
 {
     if (!functionAvailable_ || !pfnInjectMouseInput_) {

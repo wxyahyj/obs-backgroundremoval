@@ -5,6 +5,7 @@
 #include <string>
 #include <functional>
 #include <chrono>
+#include <cstdint>
 #ifdef _WIN32
 #define NOMINMAX
 #include <windows.h>
@@ -30,7 +31,8 @@ enum class ControllerType {
 // 注意: 读配置时旧值 0/1 会被归一到 AdaptivePID, 见 yolo-detector-filter.cpp。
 enum class AlgorithmType {
     AdvancedPID = 0,  // 0: 高级PID（动态P增益+自适应D+卡尔曼输出级联）
-    AiModPID    = 1   // 1: AiMod PID（双卡尔曼+atan2限幅+kp/ki积分自适应）
+    AiModPID    = 1,  // 1: AiMod PID（双卡尔曼+atan2限幅+kp/ki积分自适应）
+    DelayCompensator = 2 // 2: 云台视觉伺服（两轴独立 DelayCompensator 闭环）
 };
 
 // PID闁轰胶澧楀畵渚€宕堕悙鍓佹闁告垼濮ら弳鐔虹尵鐠囪尙鈧?
@@ -254,6 +256,14 @@ struct MouseControllerConfig {
     float externalKiRate = 0.005f;              // 缂佸鍨伴崹搴ㄦ焻閻斿搫鑺?
     float externalKiDeadband = 0.5f;           // 缂佸鍨伴崹搴☆潰鐠囨彃闅?
 
+    // === 云台视觉伺服 (DelayCompensator) 参数 ===
+    float delayLatencyMs = 12.0f;              // 链路物理延迟(ms), GmcProbe 实测值
+    float delayPixelsPerCountX = 0.55f;        // X轴每 count 对应像素移动量
+    float delayPixelsPerCountY = 0.55f;        // Y轴每 count 对应像素移动量
+    float delayResponseAlpha = 1.0f;           // 比例响应增益
+    float delayCompensationStrength = 1.0f;    // 速度前馈预判强度 (0=关闭)
+    float delaySoftStartRate = 1.0f;           // 闭环软启动平滑率 (1=全速)
+
     // 濠㈣埖纰嶇€垫岸寮介崶顏嗏偓娲触閸絾瀚归棅顏嶄簼濞煎牓鏌?
     float trackingWeightIou = 0.4f;       // IoU閻犵儤绻勯‖鍥级閸愵喖娅?
     float trackingWeightCenter = 0.3f;    // 濞戞搩鍘肩缓楣冩倷绾懐鐛╃紒鍌滅帛濞煎牓鏌?
@@ -325,6 +335,17 @@ public:
     // 閻犱礁澧介悿鍡涙儔閸曨偄娅欓悹褔顥撻崑锝夋晬閸繂娅欓柡鍕枍缂嶅懐绱旈鍡欑闁挎稑鏈ù娑欑閿濆甯涢悹浣靛€楀▓鎴︽偨婵犳碍妗ㄥ☉鎿冨幖缁?
     // x/y 濞戞挸鎼崕姘辨閻樺弶缍忛柡宥呮祫缁辨繄鎷嬮崣銉ㄧ-1閻炴稏鍔庨妵姘媴鐠恒劍鏆忛柣銏狀煼濞肩増绋夐鐐靛
     virtual void setAimOrigin(float x, float y) = 0;
+
+    // 检测结果的真实采集时间戳（steady_clock）。用于 DelayCompensator 等需要曝光时间的控制器。
+    // 默认空实现，旧后端无需修改。
+    virtual void setDetectionCaptureTime(std::chrono::steady_clock::time_point /*captureTime*/) {}
+
+    // 云台视觉伺服 GmcProbe 标定接口（仅 DelayCompensator 实现，其余后端默认无操作）。
+    virtual void requestDelayCalibrationToggle() {}
+    virtual bool isDelayCalibrationActive() const { return false; }
+    virtual bool takeDelayCalibrationWriteback(double& /*latencyMs*/, double& /*gainX*/, double& /*gainY*/) { return false; }
+    virtual void setDelayCalibrationFrame(const uint8_t* /*bgr*/, int /*width*/, int /*height*/,
+                                          std::chrono::steady_clock::time_point /*captureTime*/) {}
 };
 
 #endif
